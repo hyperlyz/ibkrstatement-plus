@@ -72,7 +72,7 @@ test("stale snapshots fall back to reparsing the encrypted raw statement", async
   assert.equal(loaded.reparsed, true);
   assert.equal(loaded.data.nav.total, 2000);
   const refreshed = await store.getReport(record.id);
-  assert.equal(refreshed.parserVersion, "2.2.0");
+  assert.equal(refreshed.parserVersion, "1.0.0");
 });
 
 test("statements from different accounts can be saved but fail merge validation on load", async () => {

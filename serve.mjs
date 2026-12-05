@@ -40,5 +40,5 @@ createServer((request, response) => {
   });
   createReadStream(filePath).pipe(response);
 }).listen(port, host, () => {
-  console.log(`IBKR Analytics Studio: http://${host}:${port}/`);
+  console.log(`IBKR Analytics Plus: http://${host}:${port}/`);
 });

@@ -1,9 +1,9 @@
-import { translate } from "./i18n.js?v=2.2.0";
-import { decodeReportFile } from "./encoding.js?v=2.2.0";
-import { parseIbkrReports } from "./parser.js?v=2.2.0";
-import { createIdleTimer } from "./autoLock.js?v=2.2.0";
-import { createVaultService } from "./vault.js?v=2.2.0";
-import { createIndexedDbStore } from "./vaultStore.js?v=2.2.0";
+import { translate } from "./i18n.js?v=1.0.0";
+import { decodeReportFile } from "./encoding.js?v=1.0.0";
+import { parseIbkrReports } from "./parser.js?v=1.0.0";
+import { createIdleTimer } from "./autoLock.js?v=1.0.0";
+import { createVaultService } from "./vault.js?v=1.0.0";
+import { createIndexedDbStore } from "./vaultStore.js?v=1.0.0";
 
 const app = document.querySelector("#app");
 
@@ -302,7 +302,7 @@ function renderLockScreen() {
     <div class="app-shell lock-shell">
       <header class="top-nav">
         <div class="top-nav-inner">
-          ${renderBrand("IBKR Analytics Studio", t("activityStatement"))}
+          ${renderBrand("IBKR Analytics Plus", t("activityStatement"))}
           <div class="top-actions">
             ${renderLanguageSwitch()}
             <button class="icon-button" id="themeToggle" type="button" title="${t("switchTheme")}" aria-label="${t("switchTheme")}">${icon(state.theme === "dark" ? "sun" : "moon")}</button>
@@ -312,7 +312,7 @@ function renderLockScreen() {
       <main class="app-main lock-main">
         <section class="lock-card">
           <span class="lock-icon" aria-hidden="true">${icon("lock")}</span>
-          <p class="eyebrow">IBKR Analytics Studio</p>
+          <p class="eyebrow">IBKR Analytics Plus</p>
           <h1>${tr("解锁已保存报表")}</h1>
           <p class="lock-copy">${tr("输入口令以解密本机保存的报表。")}</p>
           <p class="lock-count">${tr("本机已保存")} ${formatNumber(state.vaultRecordCount)} ${tr("份加密报表")}</p>
@@ -361,7 +361,7 @@ function renderUpload() {
     <div class="app-shell">
       <header class="top-nav">
         <div class="top-nav-inner">
-          ${renderBrand("IBKR Analytics Studio", t("activityStatement"))}
+          ${renderBrand("IBKR Analytics Plus", t("activityStatement"))}
           <div class="top-actions">
             ${renderLanguageSwitch()}
             <button class="icon-button" id="themeToggle" type="button" title="${t("switchTheme")}" aria-label="${t("switchTheme")}">${icon(state.theme === "dark" ? "sun" : "moon")}</button>
@@ -1131,7 +1131,7 @@ function renderSideNav() {
   return `
     <aside class="side-nav">
       <div class="side-brand">
-        ${renderBrand("IBKR Analytics", "Version 2.2")}
+        ${renderBrand("IBKR Analytics Plus", "Version 1.0")}
       </div>
       <nav class="side-nav-list" aria-label="${t("reportNav")}">
         ${tabs.map((tab) => renderNavButton(tab)).join("")}
@@ -1152,7 +1152,7 @@ function renderMobileBar() {
   return `
     <header class="mobile-bar">
       <div class="mobile-bar-main">
-        ${renderBrand("IBKR Analytics", t("localReport"))}
+        ${renderBrand("IBKR Analytics Plus", t("localReport"))}
         <div class="top-actions">
           ${renderLanguageSwitch()}
           <button class="icon-button" id="mobileExportButton" type="button" title="${t("exportJson")}" aria-label="${t("exportJson")}">${icon("download")}</button>
@@ -2335,7 +2335,7 @@ async function loadSample() {
   state.importing = true;
   render();
   try {
-    const response = await fetch("./samples/ibkr-sample-demo.csv?v=2.2.0");
+    const response = await fetch("./samples/ibkr-sample-demo.csv?v=1.0.0");
     if (!response.ok) throw new Error("sample unavailable");
     const text = await response.text();
     if (revision !== state.importRevision) return;

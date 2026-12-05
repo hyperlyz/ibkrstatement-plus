@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="assets/icon.svg" width="72" height="72" alt="IBKR Analytics Studio 图标" />
+<img src="assets/icon.svg" width="72" height="72" alt="IBKR Analytics Plus 图标" />
 
-# IBKR Analytics Studio
+# IBKR Analytics Plus
 
 **在浏览器中分析你的 IBKR 报表。**
 
 Local-first analytics for Interactive Brokers Activity Statements.
 
 <p>
-  <a href="package.json"><img src="https://img.shields.io/badge/version-2.2.0-e31937?style=flat-square" alt="Version 2.2.0" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-1.0.0-e31937?style=flat-square" alt="Version 1.0.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT License" /></a>
   <a href="#隐私与数据"><img src="https://img.shields.io/badge/processing-local-057a55?style=flat-square" alt="报表在本地处理" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/runtime_dependencies-0-475569?style=flat-square" alt="零运行时依赖" /></a>
