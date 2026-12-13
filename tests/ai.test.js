@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIbkrReport } from '../src/parser.js';
+import { DEFAULT_SOURCES } from '../src/aiTools.js';
 import { completeReport, account } from './fixtures.js';
 import {
   buildAnalysisSummary,
@@ -20,6 +21,7 @@ import {
   runAnalysisTurn,
   streamChatCompletion,
   streamProxyChatCompletion,
+  stripToolCallMarkup,
   testChatConnection,
   trimHistory,
   SSE_DONE
@@ -689,6 +691,147 @@ test('quote tool calls the same-origin proxy and feeds the delayed quote back', 
   resetAiUsageCapability();
 });
 
+test('external tools are only advertised when enabled and use the local proxies', async () => {
+  resetAiTransport();
+  resetAiToolsCapability();
+  resetAiUsageCapability();
+  const bodies = [];
+  const feedBodies = [];
+  const fetchBodies = [];
+  const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/api/ai/health')) {
+      return { ok: true, json: async () => ({ ok: true, service: 'ai-proxy' }) };
+    }
+    if (url.includes('/api/feed')) {
+      feedBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          ok: true,
+          title: 'Configured feed',
+          items: [
+            { title: 'NVIDIA news', url: 'https://news.example/nvda', summary: 'External context', publishedAt: recent, source: 'Configured feed' },
+            { title: 'Unrelated', url: 'https://news.example/other', summary: 'Nothing here', publishedAt: recent, source: 'Configured feed' }
+          ]
+        })
+      };
+    }
+    if (url.includes('/api/fetch')) {
+      fetchBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          ok: true,
+          url: 'https://example.com/article',
+          title: 'Article',
+          text: 'Fetched external body',
+          truncated: false
+        })
+      };
+    }
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1 && bodies[0].tools.some((tool) => tool.function.name === 'fetch_url')) {
+      return sseResponse([
+        {
+          choices: [{
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_s',
+                  type: 'function',
+                  function: { name: 'search_sources', arguments: '{"query":"NVIDIA news","maxResults":3}' }
+                },
+                {
+                  index: 1,
+                  id: 'call_f',
+                  type: 'function',
+                  function: { name: 'fetch_url', arguments: '{"url":"https://example.com/article"}' }
+                },
+                {
+                  index: 2,
+                  id: 'call_filings',
+                  type: 'function',
+                  function: { name: 'get_company_filings', arguments: '{"symbol":"TSM","limit":5}' }
+                }
+              ]
+            }
+          }]
+        }
+      ]);
+    }
+    return sseResponse([{ choices: [{ delta: { content: '根据外部资料……' } }] }]);
+  };
+
+  const disabled = await runAnalysisTurn({
+    data: parseIbkrReport(completeReport),
+    proxyBase: 'http://127.0.0.1:4187/index.html',
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'k',
+    model: 'm',
+    messages: [{ role: 'user', content: '最近有什么新闻' }],
+    external: false,
+    fetchImpl
+  });
+  assert.equal(disabled.content, '根据外部资料……');
+  assert.equal(bodies[0].tools.length, 16);
+  assert.ok(!bodies[0].tools.some((tool) => tool.function.name === 'fetch_url'));
+
+  resetAiTransport();
+  resetAiToolsCapability();
+  resetAiUsageCapability();
+  bodies.length = 0;
+  const summary = buildAnalysisSummary(parseIbkrReport(completeReport));
+  const messages = buildChatMessages({
+    summary,
+    userMessage: 'NVIDIA 最近有什么新闻',
+    language: 'zh',
+    external: true
+  });
+  assert.match(messages[0].content, /search_sources/);
+  assert.match(messages[0].content, /fetch_url/);
+  assert.match(messages[0].content, /get_company_filings/);
+
+  const result = await runAnalysisTurn({
+    data: parseIbkrReport(completeReport),
+    proxyBase: 'http://127.0.0.1:4187/index.html',
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'k',
+    model: 'm',
+    messages,
+    external: true,
+    fetchImpl
+  });
+
+  assert.equal(bodies[0].tools.length, 19);
+  assert.deepEqual(
+    bodies[0].tools.slice(-3).map((tool) => tool.function.name),
+    ['fetch_url', 'search_sources', 'get_company_filings']
+  );
+  assert.equal(feedBodies.length, DEFAULT_SOURCES.length + 1);
+  assert.deepEqual(feedBodies[0], { url: DEFAULT_SOURCES[0].url });
+  assert.match(feedBodies.at(-1).url, /browse-edgar\?action=getcompany&CIK=TSM/);
+  assert.deepEqual(fetchBodies[0], { url: 'https://example.com/article' });
+  const toolMessages = bodies[1].messages.filter((message) => message.role === 'tool');
+  assert.equal(toolMessages.length, 3);
+  assert.match(toolMessages[0].content, /news\.example\/nvda/);
+  assert.match(toolMessages[1].content, /Fetched external body/);
+  assert.match(toolMessages[2].content, /news\.example\/nvda/);
+  assert.match(result.trace[0], /^search_sources\(NVIDIA news: 1\)$/);
+  assert.match(result.trace[1], /^fetch_url\(example\.com: 21 chars\)$/);
+  assert.match(result.trace[2], /^get_company_filings\(TSM: 2\)$/);
+  assert.match(result.content, /外部资料/);
+
+  resetAiToolsCapability();
+  resetAiTransport();
+  resetAiUsageCapability();
+});
+
 test('tool-incompatible endpoints fall back to summary-only requests', async () => {
   resetAiTransport();
   resetAiToolsCapability();
@@ -848,6 +991,95 @@ test('repeated tool calls are cached and over-budget calls are declined', async 
   const toolMessages = bodies[1].messages.filter((message) => message.role === 'tool');
   assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ['c1', 'c2', 'c3']);
   assert.match(toolMessages[2].content, /budget exhausted/);
+
+  resetAiToolsCapability();
+  resetAiTransport();
+});
+
+test('native DSML tool-call markup is stripped and never shown as an answer', async () => {
+  resetAiTransport();
+  resetAiToolsCapability();
+  const bodies = [];
+  const markup = [
+    '<｜｜DSML｜｜ calls>',
+    '<｜｜DSML｜｜ invoke name="get_quote">',
+    '<｜｜DSML｜｜ parameter name="symbol" string="false">GOOG</｜｜DSML｜｜ parameter>',
+    '</｜｜DSML｜｜ invoke>',
+    '</｜｜DSML｜｜ calls>'
+  ].join('\n');
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/api/ai/health')) {
+      return { ok: true, json: async () => ({ ok: true, service: 'ai-proxy' }) };
+    }
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1) {
+      return sseResponse([{
+        choices: [{
+          delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'get_monthly', arguments: '{}' } }] }
+        }]
+      }]);
+    }
+    if (bodies.length === 2) {
+      return sseResponse([{ choices: [{ delta: { content: `${markup}\n\n基于已有数据的结论。` } }] }]);
+    }
+    return sseResponse([{ choices: [{ delta: { content: '基于已有数据的结论。' } }] }]);
+  };
+  const result = await runAnalysisTurn({
+    data: parseIbkrReport(completeReport),
+    proxyBase: 'http://127.0.0.1:4187/',
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'k',
+    model: 'm',
+    messages: [{ role: 'user', content: 'q' }],
+    maxCalls: 1,
+    fetchImpl
+  });
+
+  assert.equal(result.content, '基于已有数据的结论。');
+  assert.doesNotMatch(result.content, /DSML/);
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies[1].messages.some((message) => message.role === 'system' && /Do not write tool-call syntax/.test(message.content)));
+  assert.equal(stripToolCallMarkup(`${markup}\n\n保留这段文字。`), '保留这段文字。');
+
+  resetAiToolsCapability();
+  resetAiTransport();
+});
+
+test('a DSML-only reply triggers the plain-text nudge instead of becoming the answer', async () => {
+  resetAiTransport();
+  resetAiToolsCapability();
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/api/ai/health')) {
+      return { ok: true, json: async () => ({ ok: true, service: 'ai-proxy' }) };
+    }
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1) {
+      return sseResponse([{
+        choices: [{
+          delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'get_monthly', arguments: '{}' } }] }
+        }]
+      }]);
+    }
+    if (bodies.length === 2) {
+      return sseResponse([{ choices: [{ delta: { content: '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="get_quote">\n</｜｜DSML｜｜ calls>' } }] }]);
+    }
+    return sseResponse([{ choices: [{ delta: { content: '直接回答。' } }] }]);
+  };
+  const result = await runAnalysisTurn({
+    data: parseIbkrReport(completeReport),
+    proxyBase: 'http://127.0.0.1:4187/',
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'k',
+    model: 'm',
+    messages: [{ role: 'user', content: 'q' }],
+    maxCalls: 1,
+    fetchImpl
+  });
+
+  assert.equal(result.content, '直接回答。');
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[2].messages.at(-1).role, 'user');
 
   resetAiToolsCapability();
   resetAiTransport();

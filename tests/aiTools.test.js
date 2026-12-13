@@ -2,7 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseIbkrReport } from '../src/parser.js';
-import { AI_TOOL_DEFINITIONS, executeAiTool } from '../src/aiTools.js';
+import {
+  AI_TOOL_DEFINITIONS,
+  COMPANY_FILINGS_TOOL,
+  DEFAULT_SOURCES,
+  FETCH_URL_TOOL,
+  FILING_SOURCES,
+  REGIONAL_SOURCES,
+  SEARCH_SOURCES_TOOL,
+  SOURCE_CATALOG,
+  buildAiToolDefinitions,
+  executeAiTool
+} from '../src/aiTools.js';
 import { chineseReport, completeReport } from './fixtures.js';
 
 const report = parseIbkrReport(completeReport);
@@ -161,6 +172,289 @@ test('quote tool explains when the local quote proxy is unavailable', async () =
   assert.equal(forwarded.result.available, false);
   assert.equal(forwarded.result.reason, 'symbolNotFound');
   assert.match(forwarded.summary, /unavailable/);
+});
+
+test('external tools stay opt-in and are only advertised when enabled', () => {
+  assert.equal(buildAiToolDefinitions().length, AI_TOOL_DEFINITIONS.length);
+  assert.ok(!AI_TOOL_DEFINITIONS.some((tool) => tool.function.name === 'fetch_url'));
+  const withFetch = buildAiToolDefinitions({ fetchUrl: true });
+  assert.equal(withFetch.length, AI_TOOL_DEFINITIONS.length + 1);
+  assert.equal(withFetch.at(-1), FETCH_URL_TOOL);
+
+  const withSources = buildAiToolDefinitions({ fetchUrl: true, searchSources: true });
+  assert.equal(withSources.length, AI_TOOL_DEFINITIONS.length + 2);
+  assert.deepEqual(withSources.slice(-2), [FETCH_URL_TOOL, SEARCH_SOURCES_TOOL]);
+  assert.equal(FETCH_URL_TOOL.function.name, 'fetch_url');
+  assert.equal(SEARCH_SOURCES_TOOL.function.name, 'search_sources');
+  assert.deepEqual(FETCH_URL_TOOL.function.parameters.required, ['url']);
+  assert.equal(SEARCH_SOURCES_TOOL.function.parameters.required, undefined);
+
+  const full = buildAiToolDefinitions({ fetchUrl: true, searchSources: true, companyFilings: true });
+  assert.equal(full.length, AI_TOOL_DEFINITIONS.length + 3);
+  assert.deepEqual(full.slice(-3), [FETCH_URL_TOOL, SEARCH_SOURCES_TOOL, COMPANY_FILINGS_TOOL]);
+  assert.equal(COMPANY_FILINGS_TOOL.function.name, 'get_company_filings');
+  assert.deepEqual(COMPANY_FILINGS_TOOL.function.parameters.required, ['symbol']);
+  assert.equal(SOURCE_CATALOG.length, DEFAULT_SOURCES.length + REGIONAL_SOURCES.length + FILING_SOURCES.length);
+  assert.ok(REGIONAL_SOURCES.some((source) => source.id === 'hkex-news'));
+  assert.ok(REGIONAL_SOURCES.some((source) => source.id === 'china-nbs'));
+  assert.ok(FILING_SOURCES.some((source) => source.id === 'hkex-announcements'));
+  assert.ok(FILING_SOURCES.some((source) => source.id === 'sec-8k'));
+});
+
+test('fetch_url returns readable text and explains disabled or failed fetches', async () => {
+  let requested = null;
+  const fetched = await executeAiTool('fetch_url', { url: 'https://example.com/article' }, sample, {
+    externalEnabled: true,
+    fetchUrl: async (url) => {
+      requested = url;
+      return { ok: true, url, title: 'Article', text: 'Body text', truncated: false };
+    }
+  });
+  assert.equal(requested, 'https://example.com/article');
+  assert.equal(fetched.result.available, true);
+  assert.equal(fetched.result.text, 'Body text');
+  assert.match(fetched.summary, /fetch_url\(example\.com: 9 chars\)/);
+
+  const disabled = await executeAiTool('fetch_url', { url: 'https://example.com' }, sample);
+  assert.equal(disabled.result.available, false);
+  assert.equal(disabled.result.reason, 'externalToolsUnavailable');
+
+  const rejected = await executeAiTool('fetch_url', { url: 'https://example.com' }, sample, {
+    externalEnabled: true,
+    fetchUrl: async () => {
+      const error = new Error('url must point to a public host');
+      error.code = 'fetchRejected';
+      throw error;
+    }
+  });
+  assert.equal(rejected.result.available, false);
+  assert.equal(rejected.result.reason, 'fetchRejected');
+  await assert.rejects(() => executeAiTool('fetch_url', { url: 'file:///etc/passwd' }, sample), /http or https/);
+});
+
+test('search_sources filters selected feeds by keywords, recency and limits', async () => {
+  const now = new Date();
+  const recent = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const calls = [];
+  const executed = await executeAiTool('search_sources', {
+    query: 'NVIDIA earnings',
+    maxResults: 99,
+    recency: 'week',
+    sources: ['https://a.example/feed', 'https://b.example/feed', 'https://c.example/feed']
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      calls.push(url);
+      if (url.includes('b.example')) {
+        return {
+          ok: true,
+          items: [
+            { title: 'NVIDIA earnings beat', summary: 'Strong results', url: 'https://news.example/1', publishedAt: recent, source: 'B' },
+            { title: 'NVIDIA earnings beat', summary: 'Duplicate', url: 'https://news.example/1', publishedAt: recent, source: 'B' }
+          ]
+        };
+      }
+      if (url.includes('c.example')) throw new Error('source offline');
+      return {
+        ok: true,
+        items: [
+          { title: 'NVIDIA earnings', summary: 'Old story', url: 'https://news.example/old', publishedAt: '2020-01-01T00:00:00Z', source: 'A' },
+          { title: 'Other news', summary: 'Unrelated text', url: 'https://news.example/2', publishedAt: recent, source: 'A' }
+        ]
+      };
+    }
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(executed.result.available, true);
+  assert.equal(executed.result.results.length, 1);
+  assert.equal(executed.result.results[0].url, 'https://news.example/1');
+  assert.equal(executed.result.warnings.length, 1);
+  assert.match(executed.result.warnings[0].error, /offline/);
+  assert.match(executed.summary, /search_sources\(NVIDIA earnings: 1\)/);
+});
+
+test('search_sources defaults to the built-in catalog and accepts ids or public URLs', async () => {
+  const catalogCalls = [];
+  const byDefault = await executeAiTool('search_sources', { query: 'rates' }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      catalogCalls.push(url);
+      return { ok: true, items: [] };
+    }
+  });
+  assert.equal(byDefault.result.available, true);
+  assert.deepEqual(catalogCalls, DEFAULT_SOURCES.map((source) => source.url));
+  assert.deepEqual(byDefault.result.sources, DEFAULT_SOURCES.map((source) => source.url));
+
+  const selectedCalls = [];
+  const selected = await executeAiTool('search_sources', {
+    query: 'rates',
+    sources: ['cnbc-top', 'https://custom.example/feed.xml', 'not-a-source']
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      selectedCalls.push(url);
+      return { ok: true, items: [] };
+    }
+  });
+  assert.equal(selected.result.available, true);
+  assert.deepEqual(selectedCalls, [DEFAULT_SOURCES[0].url, 'https://custom.example/feed.xml']);
+  assert.deepEqual(selected.result.sources, [DEFAULT_SOURCES[0].url, 'https://custom.example/feed.xml']);
+
+  const disabled = await executeAiTool('search_sources', { query: 'news' }, sample);
+  assert.equal(disabled.result.available, false);
+  assert.equal(disabled.result.reason, 'externalSourcesUnavailable');
+
+  const invalid = await executeAiTool('search_sources', { query: 'news', sources: ['nope'] }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => ({ ok: true, items: [] })
+  });
+  assert.equal(invalid.result.available, false);
+  assert.equal(invalid.result.reason, 'invalidSources');
+
+  const failed = await executeAiTool('search_sources', { query: 'news' }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => {
+      throw new Error('feed timeout');
+    }
+  });
+  assert.equal(failed.result.available, false);
+  assert.equal(failed.result.reason, 'sourcesUnavailable');
+  assert.match(failed.result.note, /feed timeout/);
+
+  const latest = await executeAiTool('search_sources', {}, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => ({ ok: true, items: [] })
+  });
+  assert.equal(latest.result.available, true);
+  assert.deepEqual(latest.result.sources, DEFAULT_SOURCES.map((source) => source.url));
+
+  const regionalCalls = [];
+  const regional = await executeAiTool('search_sources', {
+    sources: ['hkex-news', 'china-nbs', 'hkex-announcements']
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      regionalCalls.push(url);
+      return { ok: true, items: [] };
+    }
+  });
+  assert.equal(regional.result.available, true);
+  assert.deepEqual(regionalCalls, [
+    REGIONAL_SOURCES.find((source) => source.id === 'hkex-news').url,
+    REGIONAL_SOURCES.find((source) => source.id === 'china-nbs').url,
+    FILING_SOURCES.find((source) => source.id === 'hkex-announcements').url
+  ]);
+});
+
+test('search_sources builds per-symbol news feeds for US, HK and A-share tickers', async () => {
+  const calls = [];
+  const executed = await executeAiTool('search_sources', {
+    symbols: ['GOOG', '3690.HK', '0700.HK', '600519.SS']
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      calls.push(url);
+      return { ok: true, items: [] };
+    }
+  });
+
+  assert.equal(executed.result.available, true);
+  assert.deepEqual(executed.result.symbols, ['GOOG', '3690.HK', '0700.HK', '600519.SS']);
+  assert.deepEqual(calls, [
+    'https://feeds.finance.yahoo.com/rss/2.0/headline?s=GOOG&region=US&lang=en-US',
+    'https://seekingalpha.com/api/sa/combined/GOOG.xml',
+    'https://feeds.finance.yahoo.com/rss/2.0/headline?s=3690.HK&region=US&lang=en-US',
+    'https://feeds.finance.yahoo.com/rss/2.0/headline?s=0700.HK&region=US&lang=en-US',
+    'https://feeds.finance.yahoo.com/rss/2.0/headline?s=600519.SS&region=US&lang=en-US'
+  ]);
+  assert.match(executed.summary, /search_sources\(GOOG, 3690\.HK, 0700\.HK, 600519\.SS: 0\)/);
+
+  const combined = await executeAiTool('search_sources', {
+    symbols: ['GOOG'],
+    sources: ['fed-monetary']
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => ({ ok: true, items: [] })
+  });
+  assert.deepEqual(combined.result.sources, [
+    'https://feeds.finance.yahoo.com/rss/2.0/headline?s=GOOG&region=US&lang=en-US',
+    'https://seekingalpha.com/api/sa/combined/GOOG.xml',
+    DEFAULT_SOURCES.find((source) => source.id === 'fed-monetary').url
+  ]);
+
+  const invalid = await executeAiTool('search_sources', { symbols: ['<<<'] }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => ({ ok: true, items: [] })
+  });
+  assert.equal(invalid.result.available, false);
+  assert.equal(invalid.result.reason, 'invalidSources');
+});
+
+test('get_company_filings queries SEC EDGAR and rejects non-US tickers', async () => {
+  const calls = [];
+  const executed = await executeAiTool('get_company_filings', {
+    symbol: 'tsm',
+    form: '6-K',
+    limit: 33
+  }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      calls.push(url);
+      return {
+        ok: true,
+        title: 'EDGAR',
+        items: [
+          { title: '6-K filing', url: 'https://sec.example/1', publishedAt: '2026-12-01', summary: 'Filing text' },
+          { title: '6-K filing 2', url: 'https://sec.example/2', publishedAt: '2026-11-01', summary: 'Filing text' }
+        ]
+      };
+    }
+  });
+
+  assert.equal(executed.result.available, true);
+  assert.equal(executed.result.symbol, 'TSM');
+  assert.equal(executed.result.form, '6-K');
+  assert.equal(executed.result.filings.length, 2);
+  assert.match(calls[0], /browse-edgar\?action=getcompany&CIK=TSM&type=6-K/);
+  assert.match(calls[0], /count=20&output=atom$/);
+  assert.match(executed.summary, /get_company_filings\(TSM: 2\)/);
+
+  const smallCalls = [];
+  await executeAiTool('get_company_filings', { symbol: 'AAPL', limit: 3 }, sample, {
+    externalEnabled: true,
+    fetchFeed: async (url) => {
+      smallCalls.push(url);
+      return { ok: true, items: [] };
+    }
+  });
+  assert.match(smallCalls[0], /count=10&output=atom$/);
+
+  const hk = await executeAiTool('get_company_filings', { symbol: '0700.HK' }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => {
+      throw new Error('should not be called');
+    }
+  });
+  assert.equal(hk.result.available, false);
+  assert.equal(hk.result.reason, 'filingsNotSupported');
+
+  const disabled = await executeAiTool('get_company_filings', { symbol: 'AAPL' }, sample);
+  assert.equal(disabled.result.available, false);
+  assert.equal(disabled.result.reason, 'externalToolsUnavailable');
+
+  const failed = await executeAiTool('get_company_filings', { symbol: 'AAPL' }, sample, {
+    externalEnabled: true,
+    fetchFeed: async () => {
+      const error = new Error('SEC unavailable');
+      error.code = 'feedFailed';
+      throw error;
+    }
+  });
+  assert.equal(failed.result.available, false);
+  assert.equal(failed.result.reason, 'feedFailed');
+  await assert.rejects(() => executeAiTool('get_company_filings', {}, sample), /symbol is required/);
 });
 
 test('P/L contributions can be ranked by symbol in one call', () => {

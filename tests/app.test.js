@@ -6,7 +6,7 @@ import { parseIbkrReport, parseIbkrReports } from '../src/parser.js';
 import { isChineseIbkrReport } from '../src/reportLanguage.js';
 import { decodeReportFile } from '../src/encoding.js';
 import { translate } from '../src/i18n.js';
-import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion } from '../src/ai.js';
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion, stripToolCallMarkup } from '../src/ai.js';
 import { account, stockRoundTrip, rates, forex, completeReport, chineseReport } from './fixtures.js';
 import { january, february } from './merge-fixtures.js';
 
@@ -26,7 +26,7 @@ function appHarness(language = 'en') {
     requestAnimationFrame() {},
     Image: class { set src(value) { this.onload(); } },
     parseIbkrReport, parseIbkrReports, isChineseIbkrReport, decodeReportFile, translate,
-    buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion
+    buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion, stripToolCallMarkup
   });
   const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8').replace(/^import .+;\r?$/gm, '');
   vm.runInContext(source, sandbox);
@@ -154,6 +154,10 @@ test('AI assistant tab renders localized conversation and configuration UI', () 
   assert.match(app.root.innerHTML, /Connection settings/);
   assert.match(app.root.innerHTML, /Preview the base summary \(excludes the conversation and query results\)/);
   assert.match(app.root.innerHTML, /&quot;symbol&quot;: &quot;ABC&quot;/);
+  assert.match(app.root.innerHTML, /External data \(optional\)/);
+  assert.match(app.root.innerHTML, /built-in catalog/);
+  assert.doesNotMatch(app.root.innerHTML, /RSS\/Atom sources|aiSourceUrls|Results per source search/);
+  assert.match(app.root.innerHTML, /id="aiExternalToggle" type="checkbox"/);
   app.state.language = 'zh';
   app.render();
   assert.match(app.root.innerHTML, /AI 助手/);

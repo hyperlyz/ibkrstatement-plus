@@ -3,7 +3,7 @@ import { decodeReportFile } from "./encoding.js?v=1.0.1";
 import { parseIbkrReports } from "./parser.js?v=1.0.1";
 import { createIdleTimer } from "./autoLock.js?v=1.0.1";
 import { createVaultService } from "./vault.js?v=1.0.1";
-import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, testChatConnection } from "./ai.js?v=1.0.1";
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, stripToolCallMarkup, testChatConnection } from "./ai.js?v=1.0.1";
 import { createIndexedDbStore } from "./vaultStore.js?v=1.0.1";
 
 const app = document.querySelector("#app");
@@ -1376,6 +1376,7 @@ function renderSecurityPage() {
 
 function renderAiPage(data) {
   const config = state.ai.config;
+  const external = config.external || normalizeAiExternalConfig();
   const configured = Boolean(config.baseUrl && config.model && config.apiKey);
   const summary = buildAnalysisSummary(data);
   const summaryJson = JSON.stringify(summary, null, 2);
@@ -1433,6 +1434,14 @@ function renderAiPage(data) {
               <input id="aiToolsToggle" type="checkbox"${state.ai.toolsEnabled ? " checked" : ""} />
               <span>${tr("允许按需查询本地数据（工具调用）")}</span>
             </label>
+            <fieldset class="ai-search-config">
+              <legend>${tr("外部资料（可选）")}</legend>
+              <label class="share-check">
+                <input id="aiExternalToggle" type="checkbox"${external.enabled ? " checked" : ""} />
+                <span>${tr("允许模型联网获取外部资料")}</span>
+              </label>
+              <p class="setting-hint">${escapeHtml(tr("外部资料工具默认关闭，不使用第三方搜索服务。启用后，模型会按问题自行选择内置的公开财经、区域官方与公告来源，按持仓代码查询个股新闻，也可检索其他公开 RSS/Atom 地址，或读取单个公开 URL；无需配置来源。请求经本地代理发出，纯静态托管不可用。请勿在 URL 或问题中提供账户号码或姓名。"))}</p>
+            </fieldset>
             <p class="setting-hint">${escapeHtml(tr("支持 OpenAI 兼容接口（如 DeepSeek、OpenRouter）。API Key 只在勾选“保存在此浏览器”时写入 localStorage，共享设备请勿保存。"))}</p>
             <div class="ai-config-actions">
               <button class="primary-button" type="submit">${tr("保存设置")}</button>
@@ -1442,6 +1451,7 @@ function renderAiPage(data) {
           </form>
           <div class="ai-privacy">
             <p>${escapeHtml(tr("点击发送后，基础摘要、对话内容，以及模型按需查询返回的本地数据会发送到你配置的模型服务。基础摘要不含账户编号与姓名；按需查询可能包含逐笔交易、持仓和金额，具体查询什么取决于你的问题与设置。"))}</p>
+            <p>${escapeHtml(tr("启用外部资料后，模型会通过本地代理请求内置来源、它选择的公开 RSS/Atom 地址或指定公开 URL；请求地址会显示在工具轨迹中。"))}</p>
             <details>
               <summary>${tr("查看基础摘要（不含对话与按需查询结果）")}</summary>
               <pre class="ai-preview">${escapeHtml(summaryJson)}</pre>
@@ -1478,7 +1488,7 @@ function renderAiMessage(message) {
   const streaming = state.ai.busy && !isUser && message === state.ai.messages[state.ai.messages.length - 1];
   const body = isUser
     ? escapeHtml(message.content).replace(/\n/g, "<br />")
-    : renderAssistantMarkdown(message.content || "");
+    : renderAssistantMarkdown(stripToolCallMarkup(message.content || ""));
   const trace = !isUser && message.tools?.length
     ? `<div class="ai-tool-trace">${message.tools.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>`
     : "";
@@ -1493,7 +1503,7 @@ function renderAiMessage(message) {
 
 function updateAiStream(content) {
   const bubble = document.querySelector('[data-ai-stream="1"] .ai-bubble');
-  if (bubble) bubble.innerHTML = renderAssistantMarkdown(content);
+  if (bubble) bubble.innerHTML = renderAssistantMarkdown(stripToolCallMarkup(content));
 }
 
 function updateAiToolStatus() {
@@ -1530,7 +1540,8 @@ async function sendAiMessage(rawText) {
 
   const summary = buildAnalysisSummary(state.data);
   const history = state.ai.messages.slice(0, -2);
-  const messages = buildChatMessages({ summary, history, userMessage: text, language: state.language });
+  const external = state.ai.toolsEnabled && isAiExternalEnabled(config);
+  const messages = buildChatMessages({ summary, history, userMessage: text, language: state.language, external });
   const controller = new AbortController();
   aiController = controller;
   const notices = [];
@@ -1543,6 +1554,7 @@ async function sendAiMessage(rawText) {
       model: config.model,
       messages,
       toolsEnabled: state.ai.toolsEnabled,
+      external,
       signal: controller.signal,
       onDelta: (delta) => {
         assistant.content += delta;
@@ -1598,11 +1610,15 @@ function clearAiMessages() {
 }
 
 function readAiConfigForm() {
+  const external = normalizeAiExternalConfig({
+    enabled: Boolean(document.querySelector("#aiExternalToggle")?.checked)
+  });
   return {
     baseUrl: String(document.querySelector("#aiBaseUrl")?.value || "").trim().replace(/\/+$/, ""),
     model: String(document.querySelector("#aiModel")?.value || "").trim(),
     apiKey: String(document.querySelector("#aiKey")?.value || "").trim(),
-    remember: Boolean(document.querySelector("#aiRemember")?.checked)
+    remember: Boolean(document.querySelector("#aiRemember")?.checked),
+    external
   };
 }
 
@@ -1635,18 +1651,26 @@ async function handleAiTestConnection() {
 
 function handleAiConfigSubmit(event) {
   event.preventDefault();
-  const { baseUrl, model, apiKey, remember } = readAiConfigForm();
-  state.ai.config = { baseUrl, model, apiKey, remember };
+  const { baseUrl, model, apiKey, remember, external } = readAiConfigForm();
+  state.ai.config = { baseUrl, model, apiKey, remember, external };
   resetAiToolsCapability();
   try {
     localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(remember
-      ? { baseUrl, model, apiKey, remember: true }
-      : { baseUrl, model, remember: false }));
+      ? { baseUrl, model, apiKey, remember: true, external }
+      : { baseUrl, model, remember: false, external }));
   } catch {
     // Storage may be unavailable in private browsing; the in-memory config still works.
   }
   state.ai.error = "";
   render();
+}
+
+function normalizeAiExternalConfig(value = {}) {
+  return { enabled: value?.enabled === true };
+}
+
+function isAiExternalEnabled(config) {
+  return config?.external?.enabled === true;
 }
 
 function loadAiConfig() {
@@ -1656,10 +1680,11 @@ function loadAiConfig() {
       baseUrl: String(stored.baseUrl || ""),
       model: String(stored.model || ""),
       apiKey: String(stored.apiKey || ""),
-      remember: Boolean(stored.remember && stored.apiKey)
+      remember: Boolean(stored.remember && stored.apiKey),
+      external: normalizeAiExternalConfig(stored.external)
     };
   } catch {
-    return { baseUrl: "", model: "", apiKey: "", remember: false };
+    return { baseUrl: "", model: "", apiKey: "", remember: false, external: normalizeAiExternalConfig() };
   }
 }
 

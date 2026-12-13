@@ -3,6 +3,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
+import { lookup as lookupDns } from "node:dns/promises";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
@@ -19,6 +20,16 @@ const QUOTE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const QUOTE_CURRENCIES = { US: "USD", HK: "HKD", SH: "CNY", SZ: "CNY", BJ: "CNY" };
 const QUOTE_TIME_ZONES = { US: "America/New_York", HK: "Asia/Hong_Kong", SH: "Asia/Shanghai", SZ: "Asia/Shanghai", BJ: "Asia/Shanghai" };
 const QUOTE_DELAY_NOTE = "Quote data may be delayed (US and HK feeds are commonly delayed by about 15 minutes). Report asOf and ageSeconds, and never present the quote as real-time.";
+const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_MAX_BYTES = 2 * 1024 * 1024;
+const FEED_MAX_BYTES = 8 * 1024 * 1024;
+const FETCH_MAX_REDIRECTS = 3;
+const FETCH_MAX_TEXT = 8000;
+const FEED_CACHE_MS = 5 * 60_000;
+const FEED_MAX_ITEMS = 100;
+// SEC EDGAR rejects requests whose User-Agent has no contact address.
+const FETCH_USER_AGENT = process.env.EXTERNAL_USER_AGENT
+  || "IBKR-Analytics-Plus/1.0 (local analysis; contact: contact@example.com)";
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -342,6 +353,325 @@ async function handleQuote(request, response, url, { quoteFetch, cache }) {
   }
 }
 
+function isPrivateIp(address) {
+  const ip = String(address || "").toLowerCase();
+  if (!ip) return false;
+  if (ip.includes(":")) {
+    if (ip === "::1" || ip === "::") return true;
+    if (/^fe80:/i.test(ip) || /^fc/i.test(ip) || /^fd/i.test(ip)) return true;
+    if (/^::ffff:/i.test(ip)) return isPrivateIp(ip.replace(/^::ffff:/i, ""));
+    return false;
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return false;
+  const parts = ip.split(".").map(Number);
+  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [first, second] = parts;
+  return first === 0
+    || first === 10
+    || first === 127
+    || (first === 169 && second === 254)
+    || (first === 172 && second >= 16 && second <= 31)
+    || (first === 192 && second === 168)
+    || (first === 100 && second >= 64 && second <= 127);
+}
+
+function isPrivateHostname(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
+  return isPrivateIp(host);
+}
+
+function parseExternalUrl(value) {
+  if (typeof value !== "string" || !value.trim()) throw new HttpError(400, "url is required");
+  if (value.length > 2048) throw new HttpError(400, "url is too long");
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new HttpError(400, "url is not a valid URL");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new HttpError(400, "url must use http or https");
+  }
+  if (url.username || url.password) {
+    throw new HttpError(400, "url must not contain credentials");
+  }
+  if (isPrivateHostname(url.hostname)) {
+    throw new HttpError(400, "url must point to a public host");
+  }
+  return url;
+}
+
+async function assertPublicHost(url, lookupImpl) {
+  if (isPrivateHostname(url.hostname)) {
+    throw new HttpError(400, "url must point to a public host");
+  }
+  let records;
+  try {
+    records = await lookupImpl(url.hostname, { all: true, verbatim: true });
+  } catch {
+    throw new HttpError(502, "url host could not be resolved");
+  }
+  if (!Array.isArray(records) || !records.length) {
+    throw new HttpError(502, "url host could not be resolved");
+  }
+  if (records.some((record) => isPrivateIp(record.address))) {
+    throw new HttpError(400, "url must point to a public host");
+  }
+}
+
+async function fetchExternal(urlValue, { fetchImpl, lookupImpl, accept }) {
+  let current = parseExternalUrl(urlValue);
+  for (let redirects = 0; redirects <= FETCH_MAX_REDIRECTS; redirects += 1) {
+    await assertPublicHost(current, lookupImpl);
+    const response = await fetchImpl(current.toString(), {
+      method: "GET",
+      redirect: "manual",
+      headers: { "User-Agent": FETCH_USER_AGENT, Accept: accept },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new HttpError(502, "Redirect response is missing Location");
+      current = parseExternalUrl(new URL(location, current).toString());
+      continue;
+    }
+    if (!response.ok) throw new HttpError(502, `Request returned HTTP ${response.status}`);
+    return { response, url: current };
+  }
+  throw new HttpError(502, "Too many redirects");
+}
+
+async function readLimitedBody(response, limit) {
+  const length = Number(response.headers.get("content-length"));
+  if (Number.isFinite(length) && length > limit) throw new HttpError(413, "Response is too large");
+  const reader = response.body?.getReader?.();
+  if (!reader) return new Uint8Array();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel();
+      throw new HttpError(413, "Response is too large");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
+function decodeExternalText(bytes, contentType) {
+  const charset = /charset=["']?([\w-]+)/i.exec(contentType || "")?.[1];
+  try {
+    return new TextDecoder(charset || "utf-8").decode(bytes);
+  } catch {
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+}
+
+const HTML_ENTITIES = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+  ndash: "–", mdash: "—", hellip: "…", rsquo: "’", lsquo: "‘", ldquo: "“", rdquo: "”"
+};
+
+function codePointText(code) {
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return "";
+  }
+}
+
+function decodeEntities(value) {
+  return String(value || "")
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex) => codePointText(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (match, decimal) => codePointText(parseInt(decimal, 10)))
+    .replace(/&([a-z]+);/gi, (match, name) => HTML_ENTITIES[name.toLowerCase()] ?? match);
+}
+
+function stripHtml(value) {
+  return decodeEntities(String(value || "")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cdataText(value) {
+  return String(value || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+}
+
+export function extractReadableHtml(html) {
+  const source = String(html || "");
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(source);
+  const title = stripHtml(cdataText(titleMatch?.[1] || "")).slice(0, 200);
+  const article = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(source)?.[1]
+    || /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(source)?.[1]
+    || /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(source)?.[1]
+    || source;
+  const cleaned = article
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<(nav|header|footer|aside|form|svg)\b[\s\S]*?<\/\1>/gi, " ");
+  return { title, text: stripHtml(cleaned) };
+}
+
+function firstTag(block, names) {
+  for (const name of names) {
+    const match = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)<\\/${name}>`, "i").exec(block);
+    if (match) return cdataText(match[1]);
+  }
+  return "";
+}
+
+function feedLink(block) {
+  const attrs = [...block.matchAll(/<link\b([^>]*?)\/?>(?:<\/link>)?/gi)].map((match) => match[1]);
+  const preferred = attrs.find((value) => /rel\s*=\s*["']?alternate/i.test(value)) || attrs[0] || "";
+  const href = /href\s*=\s*["']([^"']+)["']/i.exec(preferred)?.[1];
+  if (href) return href;
+  return firstTag(block, ["link"]).trim();
+}
+
+function feedDate(block) {
+  const raw = firstTag(block, ["pubDate", "published", "updated", "dc:date"]).trim();
+  if (!raw) return "";
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? raw.slice(0, 40) : date.toISOString();
+}
+
+export function parseFeed(xml, feedUrl) {
+  const source = stripHtml(firstTag(xml, ["title"])).slice(0, 200);
+  const base = feedUrl ? new URL(feedUrl) : null;
+  const items = [];
+  for (const match of String(xml || "").matchAll(/<(item|entry)\b[\s\S]*?<\/\1>/gi)) {
+    if (items.length >= FEED_MAX_ITEMS) break;
+    const block = match[0];
+    const title = stripHtml(firstTag(block, ["title"])).slice(0, 200);
+    const rawLink = decodeEntities(feedLink(block)).trim();
+    let url = "";
+    if (rawLink) {
+      try {
+        url = new URL(rawLink, base || undefined).toString();
+      } catch {
+        url = "";
+      }
+    }
+    const summary = stripHtml(firstTag(block, ["description", "summary", "content", "content:encoded"])).slice(0, 400);
+    const publishedAt = feedDate(block);
+    if (url && (title || summary)) items.push({ title, url, summary, publishedAt, source });
+  }
+  return { title: source, items };
+}
+
+function requirePostJson(request, response) {
+  if (!isAllowedOrigin(request)) {
+    sendJson(response, 403, { error: { message: "Cross-origin requests are not allowed" } });
+    return false;
+  }
+  if (!String(request.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
+    sendJson(response, 415, { error: { message: "Content-Type must be application/json" } });
+    return false;
+  }
+  return true;
+}
+
+async function handleFetchUrl(request, response, { fetchImpl, lookupImpl }) {
+  if (!requirePostJson(request, response)) return;
+  let target;
+  try {
+    target = parseExternalUrl((await readJsonBody(request))?.url);
+  } catch (error) {
+    sendJson(response, error.status || 400, { error: { message: error.message } });
+    return;
+  }
+
+  try {
+    const { response: upstream, url: finalUrl } = await fetchExternal(target.toString(), {
+      fetchImpl,
+      lookupImpl,
+      accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.1"
+    });
+    const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
+    const text = decodeExternalText(await readLimitedBody(upstream, FETCH_MAX_BYTES), contentType);
+    let title = "";
+    let body = "";
+    if (contentType.includes("text/html") || (!contentType && /<html\b/i.test(text))) {
+      const extracted = extractReadableHtml(text);
+      title = extracted.title;
+      body = extracted.text;
+    } else if (contentType.includes("text/plain") || contentType.includes("application/json") || contentType.includes("xml")) {
+      body = text.replace(/\s+/g, " ").trim();
+    } else {
+      throw new HttpError(415, `Unsupported content type: ${contentType || "unknown"}`);
+    }
+    const truncated = body.length > FETCH_MAX_TEXT;
+    sendJson(response, 200, {
+      ok: true,
+      url: finalUrl.toString(),
+      title,
+      text: body.slice(0, FETCH_MAX_TEXT),
+      truncated,
+      contentType,
+      fetchedAt: new Date().toISOString()
+    });
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(response, error.status, { error: { message: error.message } });
+      return;
+    }
+    const message = error?.message ? `Fetch failed: ${error.message}` : "Fetch failed";
+    sendJson(response, 502, { error: { message } });
+  }
+}
+
+async function handleFeed(request, response, { fetchImpl, lookupImpl, cache }) {
+  if (!requirePostJson(request, response)) return;
+  let target;
+  try {
+    target = parseExternalUrl((await readJsonBody(request))?.url);
+  } catch (error) {
+    sendJson(response, error.status || 400, { error: { message: error.message } });
+    return;
+  }
+
+  const cacheKey = target.toString();
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) {
+    sendJson(response, 200, cached.payload);
+    return;
+  }
+
+  try {
+    const { response: upstream, url: finalUrl } = await fetchExternal(target.toString(), {
+      fetchImpl,
+      lookupImpl,
+      accept: "application/rss+xml,application/atom+xml,application/xml,text/xml,*/*;q=0.1"
+    });
+    const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
+    const xml = decodeExternalText(await readLimitedBody(upstream, FEED_MAX_BYTES), contentType);
+    if (!/<(rss|feed|rdf:RDF)\b/i.test(xml)) {
+      throw new HttpError(415, "URL did not return an RSS or Atom feed");
+    }
+    const parsed = parseFeed(xml, finalUrl.toString());
+    const payload = { ok: true, url: finalUrl.toString(), title: parsed.title, items: parsed.items };
+    cache.set(cacheKey, { expires: Date.now() + FEED_CACHE_MS, payload });
+    sendJson(response, 200, payload);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(response, error.status, { error: { message: error.message } });
+      return;
+    }
+    const message = error?.message ? `Feed request failed: ${error.message}` : "Feed request failed";
+    sendJson(response, 502, { error: { message } });
+  }
+}
+
 function serveStatic(request, response, pathname) {
   const requestedPath = decodeURIComponent(pathname === "/" ? "/index.html" : pathname);
   const filePath = normalize(join(root, requestedPath));
@@ -367,8 +697,25 @@ function serveStatic(request, response, pathname) {
 export function createAppServer(options = {}) {
   const quoteFetch = options.quoteFetch || globalThis.fetch;
   const quoteCache = new Map();
+  const externalFetch = options.externalFetch || globalThis.fetch;
+  const lookupImpl = options.lookupImpl || lookupDns;
+  const feedCache = new Map();
   return createServer((request, response) => {
     const url = new URL(request.url || "/", `http://${host}:${port}`);
+
+    if (url.pathname === "/api/fetch" || url.pathname === "/api/feed") {
+      if (request.method !== "POST") {
+        response.writeHead(405, { Allow: "POST" });
+        response.end();
+        return;
+      }
+      const handler = url.pathname === "/api/fetch" ? handleFetchUrl : handleFeed;
+      handler(request, response, { fetchImpl: externalFetch, lookupImpl, cache: feedCache }).catch(() => {
+        if (response.headersSent) response.destroy();
+        else sendJson(response, 500, { error: { message: "Internal external data proxy error" } });
+      });
+      return;
+    }
 
     if (url.pathname === "/api/quote") {
       if (request.method !== "GET") {
