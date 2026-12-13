@@ -14,7 +14,8 @@ const TRUNCATABLE_KEYS = [
   "assetAllocation",
   "currencyExposure",
   "rows",
-  "sections"
+  "sections",
+  "recentTrades"
 ];
 
 function round(value, digits = 2) {
@@ -174,6 +175,191 @@ function getPosition(data, args) {
     },
     summary: `get_position(${symbol})`
   };
+}
+
+function readValue(row, keys) {
+  if (!row) return "";
+  for (const key of keys) {
+    const value = row[key];
+    if (value !== undefined && value !== null && value !== "") return value;
+  }
+  return "";
+}
+
+function readNumberField(row, keys) {
+  const value = readValue(row, keys);
+  if (value === "") return null;
+  const number = Number(String(value).replace(/,/g, ""));
+  return Number.isFinite(number) ? number : null;
+}
+
+function instrumentInfoRows(data) {
+  const rows = [];
+  for (const [name, list] of Object.entries(data.sectionRows || {})) {
+    if (/financial instrument|金融工具/i.test(name) && Array.isArray(list)) rows.push(...list);
+  }
+  return rows;
+}
+
+function findInstrumentInfo(data, symbol) {
+  const target = normalize(symbol);
+  const rows = instrumentInfoRows(data);
+  return rows.find((row) => normalize(readValue(row, ["Symbol", "代码", "股票代码"])) === target)
+    || rows.find((row) => normalize(readValue(row, ["Underlying", "标的", "底层"])) === target)
+    || null;
+}
+
+function findMtmPrice(data, symbol) {
+  const target = normalize(symbol);
+  for (const [name, rows] of Object.entries(data.sectionRows || {})) {
+    if (!/mark-to-market|按市值/i.test(name) || !Array.isArray(rows)) continue;
+    for (const row of rows) {
+      if (normalize(readValue(row, ["Symbol", "代码"])) !== target) continue;
+      const price = readNumberField(row, ["Current Price", "当前价格", "当前 价格", "Close Price", "收盘价格"]);
+      if (price) return price;
+    }
+  }
+  return null;
+}
+
+function exactOrUnderlying(rows, target) {
+  const exact = rows.filter((row) => normalize(row.symbol) === target);
+  return exact.length ? exact : rows.filter((row) => normalize(row.baseSymbol) === target);
+}
+
+function getInstrument(data, args) {
+  const symbol = readString(args.symbol, "symbol", 64);
+  if (!symbol) throw new Error("symbol is required");
+  const target = normalize(symbol);
+  const info = findInstrumentInfo(data, symbol);
+  const navTotal = Number(data.nav?.total) || 0;
+  const positions = data.positions || [];
+  const position = positions.find((item) => normalize(item.symbol) === target)
+    || positions.find((item) => normalize(item.baseSymbol) === target)
+    || null;
+  const closed = exactOrUnderlying(data.closedPositions || [], target);
+  const trades = exactOrUnderlying(data.tradeDetails || [], target);
+  const dividendKey = Object.keys(data.dividendIncome?.bySymbolBase || {})
+    .find((key) => normalize(key) === target);
+  const dividendRows = (data.dividendIncome?.rows || [])
+    .filter((row) => normalize(row.symbol) === target);
+
+  const instrument = info ? {
+    description: String(readValue(info, ["Description", "描述", "名称"])),
+    assetCategory: String(readValue(info, ["Asset Category", "资产分类", "资产类别"])) || position?.assetCategory || "",
+    type: String(readValue(info, ["Type", "类型"])),
+    exchange: String(readValue(info, ["Listing Exch", "上市交易所", "交易所"])),
+    multiplier: readNumberField(info, ["Multiplier", "乘数", "合约乘数"]),
+    underlying: String(readValue(info, ["Underlying", "标的", "底层"]))
+  } : null;
+
+  const closedBlock = closed.length ? {
+    count: closed.length,
+    realizedPLBase: money(closed.reduce((sum, row) => sum + (Number(row.realizedPL) || 0), 0)),
+    lastCloseDate: closed
+      .map((row) => String(row.closeDate || "").slice(0, 10))
+      .filter(Boolean)
+      .sort()
+      .at(-1) || ""
+  } : null;
+
+  const sortedTrades = [...trades].sort((a, b) => String(b.dateTime).localeCompare(String(a.dateTime)));
+  const tradeBlock = trades.length ? {
+    count: trades.length,
+    buys: trades.filter((trade) => normalize(trade.side) === "BUY").length,
+    sells: trades.filter((trade) => normalize(trade.side) === "SELL").length,
+    commissionsBase: money(trades.reduce((sum, trade) => sum + (Number(trade.baseCommission) || 0), 0)),
+    grossValueBase: money(trades.reduce((sum, trade) => sum + (Number(trade.baseGrossValue) || 0), 0)),
+    realizedPLBase: money(trades.reduce((sum, trade) => sum + (Number(trade.baseRealizedPL) || 0), 0)),
+    firstDate: trades.map((trade) => String(trade.date || "").slice(0, 10)).filter(Boolean).sort()[0] || "",
+    lastDate: trades.map((trade) => String(trade.date || "").slice(0, 10)).filter(Boolean).sort().at(-1) || "",
+    recentTrades: sortedTrades.slice(0, 5).map((trade) => ({
+      date: trade.date,
+      side: trade.side,
+      quantity: round(trade.quantity, 4),
+      price: money(trade.price),
+      currency: trade.currency,
+      realizedPLBase: money(trade.baseRealizedPL)
+    }))
+  } : null;
+
+  const dividendBlock = (dividendKey || dividendRows.length) ? {
+    totalBase: money(dividendKey
+      ? data.dividendIncome.bySymbolBase[dividendKey]
+      : dividendRows.reduce((sum, row) => sum + (Number(row.baseAmount) || 0), 0)),
+    paymentCount: dividendRows.length,
+    lastDate: dividendRows.map((row) => row.date).sort().at(-1) || ""
+  } : null;
+
+  const positionPrice = Number(position?.closePrice);
+  const priceValue = Number.isFinite(positionPrice) && positionPrice > 0
+    ? positionPrice
+    : findMtmPrice(data, symbol);
+  const price = priceValue !== null ? {
+    value: money(priceValue),
+    currency: position?.currency || sortedTrades[0]?.currency || data.baseCurrency || "USD",
+    source: "statement",
+    asOf: data.accountInfo?.period || "",
+    delayed: true,
+    note: "Statement snapshot price; not a live quote."
+  } : null;
+
+  const found = Boolean(info || position || closedBlock || tradeBlock || dividendBlock);
+  if (!found) {
+    return {
+      result: { found: false, symbol, currency: data.baseCurrency || "USD" },
+      summary: `get_instrument(${symbol}: not found)`
+    };
+  }
+
+  return {
+    result: {
+      found: true,
+      symbol: String(readValue(info, ["Symbol", "代码", "股票代码"])) || position?.symbol || symbol,
+      currency: data.baseCurrency || "USD",
+      instrument,
+      position: position ? compactPosition(position, navTotal) : null,
+      realized: closedBlock,
+      trades: tradeBlock,
+      dividends: dividendBlock,
+      price,
+      warnings: [
+        ...(info ? [] : ["instrumentInfoMissing"]),
+        ...(price ? [] : ["priceUnavailable"])
+      ]
+    },
+    summary: `get_instrument(${String(readValue(info, ["Symbol", "代码", "股票代码"])) || position?.symbol || symbol})`
+  };
+}
+
+const QUOTE_UNAVAILABLE_NOTE = "Quotes require the local server (npm run serve) so the same-origin /api/quote proxy can reach the market data provider. Static hosting cannot fetch quotes.";
+
+async function getQuote(data, args, context) {
+  const symbol = readString(args.symbol, "symbol", 24);
+  if (!symbol) throw new Error("symbol is required");
+  if (typeof context?.fetchQuote !== "function") {
+    return {
+      result: { available: false, symbol, reason: "quoteProxyUnavailable", note: QUOTE_UNAVAILABLE_NOTE },
+      summary: `get_quote(${symbol}: unavailable)`
+    };
+  }
+  try {
+    const quote = await context.fetchQuote(symbol);
+    return {
+      result: { available: true, ...quote },
+      summary: `get_quote(${symbol}: ${quote.price} ${quote.currency || ""} @ ${quote.asOf || "unknown"}${quote.delayed ? ", delayed" : ""})`
+    };
+  } catch (error) {
+    return {
+      result: {
+        available: false,
+        symbol,
+        reason: error?.code || "quoteUnavailable",
+        note: error instanceof Error ? error.message : QUOTE_UNAVAILABLE_NOTE
+      },
+      summary: `get_quote(${symbol}: unavailable)`
+    };
+  }
 }
 
 function listClosedPositions(data, args) {
@@ -547,6 +733,8 @@ function getDataCoverage(data) {
 const TOOL_HANDLERS = {
   list_positions: listPositions,
   get_position: getPosition,
+  get_instrument: getInstrument,
+  get_quote: getQuote,
   rank_pl_by_symbol: rankPlBySymbol,
   list_closed_positions: listClosedPositions,
   list_trades: listTrades,
@@ -579,12 +767,15 @@ function capResult(result) {
   return result;
 }
 
-export function executeAiTool(name, args = {}, data) {
+export function executeAiTool(name, args = {}, data, context = {}) {
   const handler = TOOL_HANDLERS[name];
   if (!handler) throw new Error(`Unknown tool: ${name}`);
   if (!data) throw new Error("No report is loaded");
   if (args !== null && typeof args !== "object") throw new Error("Tool arguments must be an object");
-  const executed = handler(data, args || {});
+  const executed = handler(data, args || {}, context);
+  if (executed && typeof executed.then === "function") {
+    return executed.then((value) => ({ ...value, result: capResult(value.result) }));
+  }
   return { ...executed, result: capResult(executed.result) };
 }
 
@@ -615,6 +806,36 @@ export const AI_TOOL_DEFINITIONS = [
         type: "object",
         properties: {
           symbol: { type: "string", description: "Exact symbol, e.g. AAPL or an option symbol" }
+        },
+        required: ["symbol"],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_instrument",
+      description: "One instrument by symbol: name, exchange, position, realized P/L, trades, dividends and the statement price. The price is a report snapshot, not a live quote; state the report period.",
+      parameters: {
+        type: "object",
+        properties: {
+          symbol: { type: "string", description: "Exact symbol or underlying, e.g. AAPL, 3690 or an option symbol" }
+        },
+        required: ["symbol"],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_quote",
+      description: "Near-real-time quote from the local quote proxy: price, currency, market, quote timestamp (asOf), ageSeconds and a delayed flag. Always state asOf and that the quote may be delayed; never present it as real-time. Unavailable on static hosting.",
+      parameters: {
+        type: "object",
+        properties: {
+          symbol: { type: "string", description: "Symbol, e.g. AAPL, 3690, 600000 or 0700.HK. HK uses 1-5 digits; A-shares use 6 digits" }
         },
         required: ["symbol"],
         additionalProperties: false

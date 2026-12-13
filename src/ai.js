@@ -160,6 +160,8 @@ export function buildSystemPrompt(language, summary) {
       "- Never invent data. Base answers only on the summary and on tool results; if neither contains a field, say so plainly.",
       "- The summary is partial: it keeps only the largest positions, the last 12 months and the last 14 daily rows, without per-position cost/breakeven details. Use tools for older periods, truncated rows, individual trades or single-symbol detail instead of guessing.",
       "- If positionsTruncated is true, do not treat the listed positions as the complete portfolio; query list_positions when the question needs all holdings.",
+      "- For a single instrument overview, use get_instrument before querying trades and dividends separately. Its price is a statement snapshot: state the report period and never present it as a live quote.",
+      "- When the user asks for a current price or live quote, call get_quote. It is external market data that may be delayed: always state its asOf time and that it may be delayed, and never call it real-time. If get_quote is unavailable, say quotes require the local server and fall back to the statement snapshot, clearly labeled.",
       "- Cite concrete values with their currency when drawing conclusions.",
       "- Answer concisely in Markdown. Use short bullets or tables when comparing figures.",
       "- Do not give investment advice, price predictions, or trading recommendations.",
@@ -176,6 +178,8 @@ export function buildSystemPrompt(language, summary) {
     "- 不要编造数据；只能基于摘要和工具结果回答，两者都没有的字段要明确说明。",
     "- 摘要是部分数据：只保留市值最大的持仓、最近 12 个月和最近 14 天，且不含单标的成本/摊薄成本明细。遇到更早周期、被截断的行、逐笔交易或单标的情况，调用工具查询，不要猜测。",
     "- 若 positionsTruncated 为 true，列表并非全部持仓；问题涉及完整持仓时必须调用 list_positions。",
+    "- 查看单个标的的整体情况时，先调用 get_instrument，不要分别查询交易和股息。它的价格是报表快照：必须说明报表周期，不能当作实时行情。",
+    "- 用户询问当前价格或实时行情时调用 get_quote。它是外部行情数据，可能延时：必须说明报价时间（asOf）并提示可能延时，不能直接称为实时行情。若工具不可用，说明实时行情需要本地运行服务，并改用报表快照且明确标注。",
     "- 给出结论时引用具体数值和币种。",
     "- 用 Markdown 简洁回答，对比数字时使用短列表或表格。",
     "- 不提供投资建议、价格预测或交易推荐。",
@@ -294,6 +298,14 @@ export function parseSseLine(line) {
 
 const PROXY_HEALTH_PATH = "api/ai/health";
 const PROXY_CHAT_PATH = "api/ai/chat/completions";
+const PROXY_QUOTE_PATH = "api/quote";
+const QUOTE_TIMEOUT_MS = 8000;
+
+function quoteError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
 
 export function buildUpstreamEndpoint(baseUrl) {
   return `${String(baseUrl || "").replace(/\/+$/, "")}/chat/completions`;
@@ -620,6 +632,38 @@ export async function runAnalysisTurn({
   let rounds = 0;
   let usedTools = false;
   const toolCache = new Map();
+  const quoteEndpoint = resolveEndpoint(PROXY_QUOTE_PATH, proxyBase);
+  const toolContext = {
+    fetchQuote: async (symbol) => {
+      if (!quoteEndpoint) {
+        throw quoteError("quoteProxyUnavailable", "Quote proxy is unavailable. Run the app with npm run serve to enable quotes.");
+      }
+      const endpoint = new URL(quoteEndpoint);
+      endpoint.searchParams.set("symbol", symbol);
+      let response;
+      try {
+        response = await fetchImpl(endpoint.toString(), {
+          method: "GET",
+          cache: "no-store",
+          signal: AbortSignal.timeout(QUOTE_TIMEOUT_MS)
+        });
+      } catch {
+        throw quoteError("quoteProxyUnavailable", "Quote proxy is unavailable. Run the app with npm run serve to enable quotes.");
+      }
+      const contentType = response.headers?.get?.("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw quoteError("quoteProxyUnavailable", "Quote proxy is unavailable. Static hosting cannot fetch quotes; run npm run serve locally.");
+      }
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body?.ok) {
+        throw quoteError(
+          response.status === 404 ? "symbolNotFound" : "quoteUnavailable",
+          body?.error?.message || `Quote request failed (HTTP ${response.status})`
+        );
+      }
+      return body;
+    }
+  };
   while (true) {
     const useTools = toolsAllowed && rounds <= maxRounds && callsLeft > 0;
     rounds += 1;
@@ -677,7 +721,7 @@ export async function runAnalysisTurn({
       let result;
       try {
         const args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
-        const executed = executeAiTool(call.function.name, args, data);
+        const executed = await executeAiTool(call.function.name, args, data, toolContext);
         result = executed.result;
         trace.push(executed.summary);
         onToolCall(executed.summary);

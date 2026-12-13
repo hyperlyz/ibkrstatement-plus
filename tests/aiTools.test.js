@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { parseIbkrReport } from '../src/parser.js';
 import { AI_TOOL_DEFINITIONS, executeAiTool } from '../src/aiTools.js';
 import { chineseReport, completeReport } from './fixtures.js';
 
 const report = parseIbkrReport(completeReport);
 const chinese = parseIbkrReport(chineseReport);
+const sample = parseIbkrReport(readFileSync(new URL('../samples/ibkr-sample-demo.csv', import.meta.url), 'utf8'));
 
 const dividends = 'Dividends,Header,Currency,Date,Description,Amount\n'
   + 'Dividends,Data,USD,2026-01-05,ABC(US0000000000) Cash Dividend USD 1 per Share,10\n';
@@ -16,6 +18,8 @@ test('tool definitions cover the read-only query surface', () => {
   assert.deepEqual(names, [
     'list_positions',
     'get_position',
+    'get_instrument',
+    'get_quote',
     'rank_pl_by_symbol',
     'list_closed_positions',
     'list_trades',
@@ -61,6 +65,102 @@ test('single position lookup reports missing symbols explicitly', () => {
   const missing = executeAiTool('get_position', { symbol: 'NOPE' }, report);
   assert.equal(missing.result.found, false);
   assert.match(missing.summary, /not found/);
+});
+
+test('instrument detail aggregates metadata, position, trades and a delayed statement price', () => {
+  const { result, summary } = executeAiTool('get_instrument', { symbol: 'nvda' }, sample);
+  assert.equal(result.found, true);
+  assert.equal(result.symbol, 'NVDA');
+  assert.equal(result.instrument.description, 'NVIDIA CORP');
+  assert.equal(result.instrument.exchange, 'NASDAQ');
+  assert.equal(result.instrument.multiplier, 1);
+  assert.equal(result.position.symbol, 'NVDA');
+  assert.equal(result.position.valueBase, 24435);
+  assert.equal(result.trades.count, 2);
+  assert.equal(result.trades.buys + result.trades.sells, result.trades.count);
+  assert.equal(result.price.value, 135.75);
+  assert.equal(result.price.currency, 'USD');
+  assert.equal(result.price.source, 'statement');
+  assert.equal(result.price.delayed, true);
+  assert.match(result.price.note, /not a live quote/i);
+  assert.match(result.price.asOf, /2026/);
+  assert.deepEqual(result.warnings, []);
+  assert.match(summary, /get_instrument\(NVDA\)/);
+});
+
+test('instrument detail falls back to the mark-to-market price for closed symbols', () => {
+  const { result } = executeAiTool('get_instrument', { symbol: 'AVGO' }, sample);
+  assert.equal(result.found, true);
+  assert.equal(result.position, null);
+  assert.equal(result.realized.count, 1);
+  assert.equal(result.realized.realizedPLBase, 420.3);
+  assert.equal(result.price.value, 252.4);
+  assert.equal(result.price.delayed, true);
+});
+
+test('instrument detail reports missing symbols and merges dividends', () => {
+  const missing = executeAiTool('get_instrument', { symbol: 'NOPE' }, sample);
+  assert.equal(missing.result.found, false);
+
+  const fi = 'Financial Instrument Information,Header,Asset Category,Symbol,Description,Underlying,Listing Exch,Multiplier,Type\n'
+    + 'Financial Instrument Information,Data,Stocks,ABC,ABC CORP,ABC,NASDAQ,1,COMMON\n';
+  const withDividend = parseIbkrReport(completeReport + fi
+    + 'Dividends,Header,Currency,Date,Description,Amount\n'
+    + 'Dividends,Data,USD,2026-01-05,ABC(US0000000000) Cash Dividend USD 1 per Share,10\n');
+  const { result } = executeAiTool('get_instrument', { symbol: 'abc' }, withDividend);
+  assert.equal(result.instrument.description, 'ABC CORP');
+  assert.equal(result.dividends.totalBase, 10);
+  assert.equal(result.dividends.paymentCount, 1);
+  assert.equal(result.dividends.lastDate, '2026-01-05');
+});
+
+test('quote tool returns the provider timestamp and delay disclosure', async () => {
+  let requested = null;
+  const { result, summary } = await executeAiTool('get_quote', { symbol: 'AAPL' }, sample, {
+    fetchQuote: async (symbol) => {
+      requested = symbol;
+      return {
+        ok: true,
+        symbol: 'AAPL',
+        name: 'Apple Inc.',
+        market: 'US',
+        currency: 'USD',
+        price: 338.65,
+        asOf: '2026-12-11 16:00:02',
+        asOfIso: '2026-12-11T21:00:02.000Z',
+        delayed: true,
+        delayNote: 'Quote data may be delayed.',
+        source: 'tencent'
+      };
+    }
+  });
+  assert.equal(requested, 'AAPL');
+  assert.equal(result.available, true);
+  assert.equal(result.price, 338.65);
+  assert.equal(result.currency, 'USD');
+  assert.equal(result.asOf, '2026-12-11 16:00:02');
+  assert.equal(result.delayed, true);
+  assert.match(result.delayNote, /delayed/i);
+  assert.match(summary, /338\.65 USD/);
+  assert.match(summary, /delayed/);
+});
+
+test('quote tool explains when the local quote proxy is unavailable', async () => {
+  const unavailable = await executeAiTool('get_quote', { symbol: 'AAPL' }, sample);
+  assert.equal(unavailable.result.available, false);
+  assert.equal(unavailable.result.reason, 'quoteProxyUnavailable');
+  assert.match(unavailable.result.note, /npm run serve/);
+
+  const forwarded = await executeAiTool('get_quote', { symbol: 'NOPE' }, sample, {
+    fetchQuote: async () => {
+      const error = new Error('Unknown symbol: NOPE');
+      error.code = 'symbolNotFound';
+      throw error;
+    }
+  });
+  assert.equal(forwarded.result.available, false);
+  assert.equal(forwarded.result.reason, 'symbolNotFound');
+  assert.match(forwarded.summary, /unavailable/);
 });
 
 test('P/L contributions can be ranked by symbol in one call', () => {

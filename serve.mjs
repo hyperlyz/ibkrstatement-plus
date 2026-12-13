@@ -12,6 +12,13 @@ const host = "127.0.0.1";
 const AI_BODY_LIMIT = 1024 * 1024;
 const AI_TIMEOUT_MS = 120_000;
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const QUOTE_TIMEOUT_MS = 8_000;
+const QUOTE_CACHE_MS = 45_000;
+const QUOTE_SYMBOL_PATTERN = /^[A-Z0-9.^=-]{1,24}$/;
+const QUOTE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+const QUOTE_CURRENCIES = { US: "USD", HK: "HKD", SH: "CNY", SZ: "CNY", BJ: "CNY" };
+const QUOTE_TIME_ZONES = { US: "America/New_York", HK: "Asia/Hong_Kong", SH: "Asia/Shanghai", SZ: "Asia/Shanghai", BJ: "Asia/Shanghai" };
+const QUOTE_DELAY_NOTE = "Quote data may be delayed (US and HK feeds are commonly delayed by about 15 minutes). Report asOf and ageSeconds, and never present the quote as real-time.";
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -187,6 +194,154 @@ async function handleAiChat(request, response) {
   }
 }
 
+export function resolveQuoteRequest(raw) {
+  const input = String(raw || "").trim().toUpperCase();
+  if (!input || !QUOTE_SYMBOL_PATTERN.test(input)) {
+    throw new HttpError(400, "symbol must be 1-24 letters, digits, or . ^ = -");
+  }
+  let symbol = input;
+  let market;
+  let match = input.match(/^(\d{1,5})\.HK$/);
+  if (match) {
+    market = "HK";
+    symbol = match[1];
+  } else if ((match = input.match(/^([A-Z0-9.^=-]+)\.US$/))) {
+    market = "US";
+    symbol = match[1];
+  } else if (/^\d{1,5}$/.test(input)) {
+    market = "HK";
+  } else if (/^\d{6}$/.test(input)) {
+    market = /^[569]/.test(input) ? "SH" : /^[48]/.test(input) ? "BJ" : "SZ";
+  } else {
+    market = "US";
+  }
+  const code = market === "HK"
+    ? `hk${symbol.padStart(5, "0")}`
+    : `${market.toLowerCase()}${symbol}`;
+  return { symbol, market, code };
+}
+
+function parseProviderTime(value, market) {
+  let match = /^(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(value || "");
+  if (!match) match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value || "");
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second] = match.map(Number);
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
+  const fields = {};
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: QUOTE_TIME_ZONES[market],
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+  for (const part of formatter.formatToParts(new Date(utcGuess))) {
+    if (part.type !== "literal") fields[part.type] = Number(part.value);
+  }
+  const asUtc = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second);
+  const epoch = utcGuess - (asUtc - utcGuess);
+  return { iso: new Date(epoch).toISOString(), epoch };
+}
+
+function quoteNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+export function parseTencentQuote(text, request) {
+  const escaped = request.code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`v_${escaped}="([^"]*)"`, "i").exec(String(text || ""));
+  if (!match || !match[1]) return null;
+  const parts = match[1].split("~");
+  const price = quoteNumber(parts[3]);
+  if (price === null || price <= 0) return null;
+  const time = parseProviderTime(parts[30], request.market);
+  return {
+    ok: true,
+    symbol: request.symbol,
+    name: parts[1] || "",
+    market: request.market,
+    currency: QUOTE_CURRENCIES[request.market],
+    price,
+    previousClose: quoteNumber(parts[4]),
+    open: quoteNumber(parts[5]),
+    high: quoteNumber(parts[33]),
+    low: quoteNumber(parts[34]),
+    change: quoteNumber(parts[31]),
+    changePct: quoteNumber(parts[32]),
+    providerCode: parts[2] || request.code,
+    asOf: parts[30] || "",
+    asOfIso: time ? time.iso : null,
+    source: "tencent",
+    delayed: true,
+    delayNote: QUOTE_DELAY_NOTE
+  };
+}
+
+function decodeProviderText(bytes) {
+  try {
+    return new TextDecoder("gbk").decode(bytes);
+  } catch {
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+}
+
+async function handleQuote(request, response, url, { quoteFetch, cache }) {
+  if (!isAllowedOrigin(request)) {
+    sendJson(response, 403, { error: { message: "Cross-origin requests are not allowed" } });
+    return;
+  }
+  let quoteRequest;
+  try {
+    quoteRequest = resolveQuoteRequest(url.searchParams.get("symbol"));
+  } catch (error) {
+    sendJson(response, error.status || 400, { error: { message: error.message } });
+    return;
+  }
+
+  const decorate = (quote) => {
+    const asOfMs = quote.asOfIso ? Date.parse(quote.asOfIso) : NaN;
+    return {
+      ...quote,
+      symbol: quoteRequest.symbol,
+      servedAt: new Date().toISOString(),
+      ageSeconds: Number.isFinite(asOfMs) ? Math.max(0, Math.round((Date.now() - asOfMs) / 1000)) : null
+    };
+  };
+
+  const cached = cache.get(quoteRequest.code);
+  if (cached && cached.expires > Date.now()) {
+    sendJson(response, 200, decorate(cached.quote));
+    return;
+  }
+
+  try {
+    const upstream = await quoteFetch(`https://qt.gtimg.cn/q=${encodeURIComponent(quoteRequest.code)}`, {
+      headers: { "User-Agent": QUOTE_USER_AGENT, Accept: "*/*" },
+      signal: AbortSignal.timeout(QUOTE_TIMEOUT_MS)
+    });
+    if (!upstream.ok) throw new HttpError(502, `Quote provider returned HTTP ${upstream.status}`);
+    const bytes = await upstream.arrayBuffer();
+    const quote = parseTencentQuote(decodeProviderText(bytes), quoteRequest);
+    if (!quote) {
+      sendJson(response, 404, { error: { message: `Unknown symbol: ${quoteRequest.symbol}` } });
+      return;
+    }
+    cache.set(quoteRequest.code, { expires: Date.now() + QUOTE_CACHE_MS, quote });
+    sendJson(response, 200, decorate(quote));
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(response, error.status, { error: { message: error.message } });
+      return;
+    }
+    const message = error?.message ? `Quote request failed: ${error.message}` : "Quote request failed";
+    sendJson(response, 502, { error: { message } });
+  }
+}
+
 function serveStatic(request, response, pathname) {
   const requestedPath = decodeURIComponent(pathname === "/" ? "/index.html" : pathname);
   const filePath = normalize(join(root, requestedPath));
@@ -209,9 +364,24 @@ function serveStatic(request, response, pathname) {
   createReadStream(filePath).pipe(response);
 }
 
-export function createAppServer() {
+export function createAppServer(options = {}) {
+  const quoteFetch = options.quoteFetch || globalThis.fetch;
+  const quoteCache = new Map();
   return createServer((request, response) => {
     const url = new URL(request.url || "/", `http://${host}:${port}`);
+
+    if (url.pathname === "/api/quote") {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      handleQuote(request, response, url, { quoteFetch, cache: quoteCache }).catch(() => {
+        if (response.headersSent) response.destroy();
+        else sendJson(response, 500, { error: { message: "Internal quote proxy error" } });
+      });
+      return;
+    }
 
     if (url.pathname === "/api/ai/health") {
       if (request.method !== "GET") {

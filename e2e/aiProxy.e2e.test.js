@@ -265,7 +265,7 @@ test("AI chat streams through the same-origin proxy without upstream CORS", {
     assert.equal(firstChat.body.stream, true);
     assert.equal(firstChat.body.tool_choice, "auto");
     assert.deepEqual(firstChat.body.stream_options, { include_usage: true });
-    assert.equal(firstChat.body.tools.length, 14);
+    assert.equal(firstChat.body.tools.length, 16);
     assert.equal(firstChat.body.messages[0].role, "system");
     assert.match(firstChat.body.messages[0].content, /报表摘要/);
     assert.equal(firstChat.body.messages.at(-1).content, "总结本月盈亏");

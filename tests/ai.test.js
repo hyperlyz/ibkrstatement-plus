@@ -590,7 +590,7 @@ test('analysis turns execute local tools and feed results back', async () => {
   assert.deepEqual(deltas, ['持仓只有 ABC。']);
   assert.equal(bodies.length, 2);
   assert.ok(Array.isArray(bodies[0].tools));
-  assert.equal(bodies[0].tools.length, 14);
+  assert.equal(bodies[0].tools.length, 16);
   assert.equal(bodies[0].tool_choice, 'auto');
   const toolMessage = bodies[1].messages.find((message) => message.role === 'tool');
   assert.equal(toolMessage.tool_call_id, 'call_1');
@@ -607,6 +607,82 @@ test('analysis turns execute local tools and feed results back', async () => {
     totalTokens: 240,
     requests: 2
   });
+
+  resetAiToolsCapability();
+  resetAiTransport();
+  resetAiUsageCapability();
+});
+
+test('quote tool calls the same-origin proxy and feeds the delayed quote back', async () => {
+  resetAiTransport();
+  resetAiToolsCapability();
+  resetAiUsageCapability();
+  const bodies = [];
+  const quoteUrls = [];
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/api/ai/health')) {
+      return { ok: true, json: async () => ({ ok: true, service: 'ai-proxy' }) };
+    }
+    if (url.includes('/api/quote')) {
+      quoteUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          ok: true,
+          symbol: 'AAPL',
+          price: 338.65,
+          currency: 'USD',
+          asOf: '2026-12-11 16:00:02',
+          asOfIso: '2026-12-11T21:00:02.000Z',
+          ageSeconds: 120,
+          delayed: true,
+          delayNote: 'Quote data may be delayed.'
+        })
+      };
+    }
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1) {
+      return sseResponse([
+        {
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: 'call_q',
+                type: 'function',
+                function: { name: 'get_quote', arguments: '{"symbol":"AAPL"}' }
+              }]
+            }
+          }]
+        }
+      ]);
+    }
+    return sseResponse([{ choices: [{ delta: { content: '报价 338.65 USD，时间 2026-12-11 16:00:02，可能延时。' } }] }]);
+  };
+  const tools = [];
+  const result = await runAnalysisTurn({
+    data: parseIbkrReport(completeReport),
+    proxyBase: 'http://127.0.0.1:4187/index.html',
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'k',
+    model: 'm',
+    messages: [{ role: 'user', content: 'AAPL 现在多少钱' }],
+    onToolCall: (summary) => tools.push(summary),
+    fetchImpl
+  });
+
+  assert.equal(quoteUrls.length, 1);
+  assert.match(quoteUrls[0], /\/api\/quote\?symbol=AAPL$/);
+  assert.equal(bodies.length, 2);
+  const toolMessage = bodies[1].messages.find((message) => message.role === 'tool');
+  assert.equal(toolMessage.tool_call_id, 'call_q');
+  assert.match(toolMessage.content, /"delayed":true/);
+  assert.match(toolMessage.content, /"asOf":"2026-12-11 16:00:02"/);
+  assert.deepEqual(result.trace, ['get_quote(AAPL: 338.65 USD @ 2026-12-11 16:00:02, delayed)']);
+  assert.deepEqual(tools, result.trace);
+  assert.match(result.content, /可能延时/);
 
   resetAiToolsCapability();
   resetAiTransport();
