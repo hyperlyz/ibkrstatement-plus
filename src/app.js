@@ -3,6 +3,7 @@ import { decodeReportFile } from "./encoding.js?v=1.0.0";
 import { parseIbkrReports } from "./parser.js?v=1.0.0";
 import { createIdleTimer } from "./autoLock.js?v=1.0.0";
 import { createVaultService } from "./vault.js?v=1.0.0";
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, testChatConnection } from "./ai.js?v=1.0.0";
 import { createIndexedDbStore } from "./vaultStore.js?v=1.0.0";
 
 const app = document.querySelector("#app");
@@ -12,6 +13,7 @@ const tabs = [
   { id: "positions", labelKey: "tabPositions", titleKey: "positionsTitle", icon: "wallet" },
   { id: "performance", labelKey: "tabPerformance", titleKey: "performanceTitle", icon: "chart" },
   { id: "daily", labelKey: "tabDaily", titleKey: "dailyTitle", icon: "calendar" },
+  { id: "ai", labelKey: "tabAi", titleKey: "aiTitle", icon: "chat" },
   { id: "data", labelKey: "tabData", titleKey: "dataTitle", icon: "database" }
 ];
 
@@ -27,11 +29,13 @@ const copy = {
     tabPositions: "持仓",
     tabPerformance: "收益",
     tabDaily: "每日",
+    tabAi: "AI 分析",
     tabData: "数据",
     overviewTitle: "账户总览",
     positionsTitle: "持仓明细",
     performanceTitle: "绩效概览",
     dailyTitle: "每日统计",
+    aiTitle: "AI 助手",
     dataTitle: "数据质量",
     switchTheme: "切换主题",
     mainNav: "主导航",
@@ -103,11 +107,13 @@ const copy = {
     tabPositions: "Positions",
     tabPerformance: "Performance",
     tabDaily: "Daily",
+    tabAi: "AI Analysis",
     tabData: "Data",
     overviewTitle: "Account Overview",
     positionsTitle: "Positions",
     performanceTitle: "Performance",
     dailyTitle: "Daily Stats",
+    aiTitle: "AI Assistant",
     dataTitle: "Data Quality",
     switchTheme: "Toggle theme",
     mainNav: "Primary navigation",
@@ -189,6 +195,7 @@ const icons = {
   chart: '<path d="M4 19V5" /><path d="M4 19h16" /><path d="M8 16v-4" /><path d="M12 16V8" /><path d="M16 16v-6" />',
   calendar: '<rect x="4" y="5" width="16" height="15" rx="2" /><path d="M8 3v4" /><path d="M16 3v4" /><path d="M4 10h16" /><path d="M8 14h.01" /><path d="M12 14h.01" /><path d="M16 14h.01" /><path d="M8 17h.01" /><path d="M12 17h.01" />',
   database: '<ellipse cx="12" cy="5" rx="7" ry="3" /><path d="M5 5v6c0 1.7 3.1 3 7 3s7-1.3 7-3V5" /><path d="M5 11v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6" />',
+  chat: '<path d="M4 5h16v11H9l-5 4V5Z" /><path d="M8 9h8" /><path d="M8 12h5" />',
   search: '<circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" />',
   reset: '<path d="M4 12a8 8 0 1 0 2.3-5.7" /><path d="M4 4v5h5" />',
   download: '<path d="M12 4v10" /><path d="m7 9 5 5 5-5" /><path d="M5 20h14" />',
@@ -217,6 +224,16 @@ let pendingSaveSources = null;
 let idleTimer = null;
 let idleTimeoutMs = null;
 let idleEventsBound = false;
+let aiController = null;
+
+const AI_CONFIG_KEY = "ibkr-ai-config";
+const AI_TOOLS_KEY = "ibkr-ai-tools";
+const AI_SUGGESTIONS = [
+  "总结本月盈亏的主要来源",
+  "哪些持仓贡献了最大风险？",
+  "对比已实现与未实现收益",
+  "按标的列出盈亏贡献前五名"
+];
 
 const state = {
   data: null,
@@ -249,7 +266,15 @@ const state = {
   vaultConfirmDelete: false,
   vaultSetupOpen: false,
   vaultSetupError: "",
-  vaultBackup: null
+  vaultBackup: null,
+  ai: {
+    config: loadAiConfig(),
+    messages: [],
+    input: "",
+    busy: false,
+    error: "",
+    toolsEnabled: localStorage.getItem(AI_TOOLS_KEY) !== "0"
+  }
 };
 
 applyTheme();
@@ -1100,6 +1125,9 @@ function renderDashboard() {
   `;
 
   bindDashboardEvents();
+  if (state.activeTab === "ai") {
+    scrollAiMessages();
+  }
   if (state.shareOpen) {
     requestAnimationFrame(renderShareImagePreview);
   }
@@ -1240,6 +1268,7 @@ function renderShareDialog() {
 function renderActiveTab() {
   if (state.activeTab === "security") return renderSecurityPage();
   if (state.activeTab === "settings") return renderSettingsPage();
+  if (state.activeTab === "ai") return renderAiPage(state.data);
   if (state.activeTab === "positions") return renderPositions(state.data);
   if (state.activeTab === "daily") return renderDailyStats(state.data);
   if (state.activeTab === "data") return renderDataQuality(state.data);
@@ -1338,10 +1367,300 @@ function renderSecurityPage() {
           <div class="card-header"><h2>${tr("隐私说明")}</h2></div>
           <p class="security-copy">${tr("文件只在当前浏览器中读取、解析并加密保存，不上传服务器。加密数据仅保留在本机浏览器，可随时导出或删除。")}</p>
           <p class="security-copy">${tr("口令只用于本机解密，不会离开设备；忘记口令将无法恢复已保存的报表，请务必自行备份。")}</p>
+          <p class="security-copy">${tr("启用 AI 分析时，只有你主动发送的聚合摘要、对话和按需查询结果会发往所配置的模型服务；摘要不包含账户编号、姓名和逐笔原始记录。")}</p>
         </section>
       </div>
     </div>
   `;
+}
+
+function renderAiPage(data) {
+  const config = state.ai.config;
+  const configured = Boolean(config.baseUrl && config.model && config.apiKey);
+  const summary = buildAnalysisSummary(data);
+  const summaryJson = JSON.stringify(summary, null, 2);
+  const contextTokens = estimateTokens(summaryJson);
+  return `
+    <div class="content-stack ai-page">
+      ${renderPageHeading(t("aiTitle"), data, tr("用自然语言分析当前报表的收益、持仓和交易数据。"))}
+      <div class="grid-12">
+        <section class="dashboard-card span-7 ai-chat-card">
+          <div class="card-header">
+            <h2>${tr("对话")}</h2>
+            <button class="secondary-button" id="aiClearButton" type="button"${state.ai.busy || !state.ai.messages.length ? " disabled" : ""}>${tr("清空对话")}</button>
+          </div>
+          <div class="ai-messages" id="aiMessages">
+            ${state.ai.messages.length ? state.ai.messages.map(renderAiMessage).join("") : `
+              <div class="ai-empty">
+                <p>${tr("暂无对话。可以先问一个问题。")}</p>
+                <div class="ai-suggestions">
+                  ${AI_SUGGESTIONS.map((prompt) => `<button class="ai-suggestion" type="button" data-ai-prompt="${escapeAttribute(tr(prompt))}">${escapeHtml(tr(prompt))}</button>`).join("")}
+                </div>
+              </div>`}
+          </div>
+          ${state.ai.error ? `<div class="error-banner" role="alert">${escapeHtml(state.ai.error)}</div>` : ""}
+          <form class="ai-composer" id="aiForm">
+            <textarea id="aiInput" rows="2" placeholder="${escapeAttribute(tr("输入问题，Enter 发送，Shift+Enter 换行"))}">${escapeHtml(state.ai.input)}</textarea>
+            ${state.ai.busy
+              ? `<button class="secondary-button" id="aiStopButton" type="button">${tr("停止")}</button>`
+              : `<button class="primary-button" type="submit">${icon("arrowUp")}${tr("发送")}</button>`}
+          </form>
+          <p class="ai-meta">${tr("上下文约")} ${formatNumber(contextTokens)} tokens · ${tr("AI 生成内容可能有误，请以报表数据为准；不构成投资建议。")}</p>
+        </section>
+        <section class="dashboard-card span-5 ai-config-card" id="aiConfigCard">
+          <div class="card-header">
+            <h2>${tr("连接设置")}</h2>
+            <span class="pill${configured ? " positive" : ""}">${configured ? tr("已配置") : tr("未配置")}</span>
+          </div>
+          <form class="ai-config-form" id="aiConfigForm" autocomplete="off">
+            <label class="ai-field">
+              <span>${tr("API 地址")}</span>
+              <input id="aiBaseUrl" type="url" value="${escapeAttribute(config.baseUrl)}" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="ai-field">
+              <span>${tr("模型")}</span>
+              <input id="aiModel" type="text" value="${escapeAttribute(config.model)}" placeholder="gpt-4o-mini" />
+            </label>
+            <label class="ai-field">
+              <span>${tr("API Key")}</span>
+              <input id="aiKey" type="password" value="${escapeAttribute(config.apiKey)}" placeholder="sk-..." autocomplete="new-password" />
+            </label>
+            <label class="share-check">
+              <input id="aiRemember" type="checkbox"${config.remember ? " checked" : ""} />
+              <span>${tr("保存在此浏览器")}</span>
+            </label>
+            <label class="share-check">
+              <input id="aiToolsToggle" type="checkbox"${state.ai.toolsEnabled ? " checked" : ""} />
+              <span>${tr("允许按需查询本地数据（工具调用）")}</span>
+            </label>
+            <p class="setting-hint">${escapeHtml(tr("支持 OpenAI 兼容接口（如 DeepSeek、OpenRouter）。API Key 只在勾选“保存在此浏览器”时写入 localStorage，共享设备请勿保存。"))}</p>
+            <div class="ai-config-actions">
+              <button class="primary-button" type="submit">${tr("保存设置")}</button>
+              <button class="secondary-button" id="aiTestButton" type="button">${tr("测试连接")}</button>
+            </div>
+            <p class="ai-test-result" id="aiTestResult" role="status" aria-live="polite"></p>
+          </form>
+          <div class="ai-privacy">
+            <p>${escapeHtml(tr("点击发送后，基础摘要、对话内容，以及模型按需查询返回的本地数据会发送到你配置的模型服务。基础摘要不含账户编号与姓名；按需查询可能包含逐笔交易、持仓和金额，具体查询什么取决于你的问题与设置。"))}</p>
+            <details>
+              <summary>${tr("查看基础摘要（不含对话与按需查询结果）")}</summary>
+              <pre class="ai-preview">${escapeHtml(summaryJson)}</pre>
+              <p class="setting-hint">${escapeHtml(tr("以上仅为固定发送的基础摘要；按需查询结果在发送时动态生成，不在此预览中。"))}</p>
+            </details>
+          </div>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
+function formatUsageCount(value) {
+  return Number.isFinite(value) ? formatNumber(value) : tr("未提供");
+}
+
+function renderAiUsage(usage) {
+  if (!usage || !Number.isFinite(usage.totalTokens)) return "";
+  const lines = [
+    `${tr("输出")} ${formatUsageCount(usage.outputTokens)}`,
+    `${tr("缓存未命中输入")} ${formatUsageCount(usage.cacheMissInputTokens)}`,
+    `${tr("缓存命中输入")} ${formatUsageCount(usage.cacheHitInputTokens)}`
+  ];
+  const title = `${tr("本回合消耗")} ${formatNumber(usage.totalTokens)} tokens · ${lines.join(" · ")}`;
+  const tip = lines.map((line) => `<span>${escapeHtml(line)}</span>`).join("");
+  return `<span class="ai-usage" tabindex="0" role="note" aria-label="${escapeAttribute(title)}">
+    <span class="ai-token-usage">${formatNumber(usage.totalTokens)} tokens</span>
+    <span class="ai-usage-tip" role="tooltip">${tip}</span>
+  </span>`;
+}
+
+function renderAiMessage(message) {
+  const isUser = message.role === "user";
+  const streaming = state.ai.busy && !isUser && message === state.ai.messages[state.ai.messages.length - 1];
+  const body = isUser
+    ? escapeHtml(message.content).replace(/\n/g, "<br />")
+    : renderAssistantMarkdown(message.content || "");
+  const trace = !isUser && message.tools?.length
+    ? `<div class="ai-tool-trace">${message.tools.map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>`
+    : "";
+  const usage = !isUser ? renderAiUsage(message.usage) : "";
+  return `
+    <div class="ai-message ${isUser ? "is-user" : "is-assistant"}"${streaming ? ' data-ai-stream="1"' : ""}>
+      <span class="ai-role">${isUser ? tr("你") : tr("助手")}</span>
+      <div class="ai-bubble">${!isUser && streaming && !message.content ? `<span class="ai-typing">${tr("思考中…")}</span>` : body}${trace}${usage}</div>
+    </div>
+  `;
+}
+
+function updateAiStream(content) {
+  const bubble = document.querySelector('[data-ai-stream="1"] .ai-bubble');
+  if (bubble) bubble.innerHTML = renderAssistantMarkdown(content);
+}
+
+function updateAiToolStatus() {
+  const bubble = document.querySelector('[data-ai-stream="1"] .ai-bubble');
+  if (bubble) bubble.innerHTML = `<span class="ai-typing">${tr("正在查询本地数据…")}</span>`;
+}
+
+function scrollAiMessages() {
+  requestAnimationFrame(() => {
+    const list = document.querySelector("#aiMessages");
+    if (list) list.scrollTop = list.scrollHeight;
+  });
+}
+
+async function sendAiMessage(rawText) {
+  if (state.ai.busy) return;
+  const text = String(rawText || "").trim();
+  if (!text) return;
+  const config = state.ai.config;
+  if (!config.baseUrl || !config.model || !config.apiKey) {
+    state.ai.error = tr("请先填写 API 地址、模型和 API Key。");
+    render();
+    document.querySelector("#aiBaseUrl")?.focus();
+    return;
+  }
+  state.ai.input = "";
+  state.ai.error = "";
+  state.ai.messages.push({ role: "user", content: text });
+  const assistant = { role: "assistant", content: "" };
+  state.ai.messages.push(assistant);
+  state.ai.busy = true;
+  render();
+  scrollAiMessages();
+
+  const summary = buildAnalysisSummary(state.data);
+  const history = state.ai.messages.slice(0, -2);
+  const messages = buildChatMessages({ summary, history, userMessage: text, language: state.language });
+  const controller = new AbortController();
+  aiController = controller;
+  const notices = [];
+  try {
+    const result = await runAnalysisTurn({
+      data: state.data,
+      proxyBase: document.baseURI,
+      baseUrl: config.baseUrl,
+      apiKey: config.apiKey,
+      model: config.model,
+      messages,
+      toolsEnabled: state.ai.toolsEnabled,
+      signal: controller.signal,
+      onDelta: (delta) => {
+        assistant.content += delta;
+        updateAiStream(assistant.content);
+      },
+      onToolCall: () => {
+        if (!assistant.content.trim()) updateAiToolStatus();
+      },
+      onNotice: (code) => {
+        if (code === "tools-unsupported") notices.push(tr("该接口不支持工具调用，已回退为摘要模式。"));
+      }
+    });
+    assistant.tools = [...result.trace, ...notices];
+    assistant.usage = result.usage;
+    if (!assistant.content.trim()) {
+      assistant.content = result.trace.length
+        ? tr("已达到本地查询上限，模型未能给出最终回答。请换个问法或缩小范围。")
+        : tr("模型没有返回内容。");
+    }
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      if (assistant.content.trim()) assistant.content += `\n\n${tr("（已停止生成）")}`;
+      else state.ai.messages.pop();
+    } else {
+      state.ai.messages.pop();
+      state.ai.error = tr("AI 请求失败：") + describeAiError(error);
+    }
+  } finally {
+    aiController = null;
+    state.ai.busy = false;
+    render();
+    scrollAiMessages();
+  }
+}
+
+function describeAiError(error) {
+  const message = error?.message || String(error);
+  if (error instanceof TypeError && /fetch/i.test(message)) {
+    return tr("无法连接模型服务：网络不可达，或该接口不允许浏览器跨域（CORS）。本地运行 npm run serve 时会自动使用同源代理。");
+  }
+  return message;
+}
+
+function stopAiMessage() {
+  aiController?.abort();
+}
+
+function clearAiMessages() {
+  if (state.ai.busy) return;
+  state.ai.messages = [];
+  state.ai.error = "";
+  render();
+}
+
+function readAiConfigForm() {
+  return {
+    baseUrl: String(document.querySelector("#aiBaseUrl")?.value || "").trim().replace(/\/+$/, ""),
+    model: String(document.querySelector("#aiModel")?.value || "").trim(),
+    apiKey: String(document.querySelector("#aiKey")?.value || "").trim(),
+    remember: Boolean(document.querySelector("#aiRemember")?.checked)
+  };
+}
+
+async function handleAiTestConnection() {
+  const button = document.querySelector("#aiTestButton");
+  const result = document.querySelector("#aiTestResult");
+  const show = (status, message) => {
+    if (!result) return;
+    result.className = `ai-test-result is-${status}`;
+    result.textContent = message;
+  };
+  const { baseUrl, model, apiKey } = readAiConfigForm();
+  if (!baseUrl || !model || !apiKey) {
+    show("error", tr("请先填写 API 地址、模型和 API Key。"));
+    return;
+  }
+  if (button) button.disabled = true;
+  show("pending", tr("正在测试连接…"));
+  const started = performance.now();
+  try {
+    await testChatConnection({ baseUrl, model, apiKey, proxyBase: document.baseURI });
+    const elapsed = Math.max(1, Math.round(performance.now() - started));
+    show("ok", `${tr("连接成功")} · ${formatNumber(elapsed)} ms`);
+  } catch (error) {
+    show("error", tr("连接失败：") + describeAiError(error));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function handleAiConfigSubmit(event) {
+  event.preventDefault();
+  const { baseUrl, model, apiKey, remember } = readAiConfigForm();
+  state.ai.config = { baseUrl, model, apiKey, remember };
+  resetAiToolsCapability();
+  try {
+    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(remember
+      ? { baseUrl, model, apiKey, remember: true }
+      : { baseUrl, model, remember: false }));
+  } catch {
+    // Storage may be unavailable in private browsing; the in-memory config still works.
+  }
+  state.ai.error = "";
+  render();
+}
+
+function loadAiConfig() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(AI_CONFIG_KEY) || "{}");
+    return {
+      baseUrl: String(stored.baseUrl || ""),
+      model: String(stored.model || ""),
+      apiKey: String(stored.apiKey || ""),
+      remember: Boolean(stored.remember && stored.apiKey)
+    };
+  } catch {
+    return { baseUrl: "", model: "", apiKey: "", remember: false };
+  }
 }
 
 function renderOverview(data) {
@@ -2117,6 +2436,7 @@ function bindDashboardEvents() {
   bindThemeToggle();
   bindLanguageSwitch();
   bindVaultEvents();
+  bindAiEvents();
   const addInput = document.querySelector("#addStatementsInput");
   document.querySelector("#addStatementsButton")?.addEventListener("click", () => addInput?.click());
   addInput?.addEventListener("change", () => {
@@ -2222,6 +2542,33 @@ function bindDashboardEvents() {
 
 function bindThemeToggle() {
   document.querySelector("#themeToggle")?.addEventListener("click", toggleTheme);
+}
+
+function bindAiEvents() {
+  document.querySelector("#aiForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendAiMessage(document.querySelector("#aiInput")?.value || "");
+  });
+  document.querySelector("#aiInput")?.addEventListener("input", (event) => {
+    state.ai.input = event.currentTarget.value;
+  });
+  document.querySelector("#aiInput")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendAiMessage(event.currentTarget.value);
+    }
+  });
+  document.querySelector("#aiStopButton")?.addEventListener("click", stopAiMessage);
+  document.querySelector("#aiClearButton")?.addEventListener("click", clearAiMessages);
+  document.querySelector("#aiConfigForm")?.addEventListener("submit", handleAiConfigSubmit);
+  document.querySelector("#aiTestButton")?.addEventListener("click", handleAiTestConnection);
+  document.querySelector("#aiToolsToggle")?.addEventListener("change", (event) => {
+    state.ai.toolsEnabled = Boolean(event.currentTarget.checked);
+    localStorage.setItem(AI_TOOLS_KEY, state.ai.toolsEnabled ? "1" : "0");
+  });
+  document.querySelectorAll("[data-ai-prompt]").forEach((button) => {
+    button.addEventListener("click", () => sendAiMessage(button.dataset.aiPrompt || ""));
+  });
 }
 
 function bindLanguageSwitch() {

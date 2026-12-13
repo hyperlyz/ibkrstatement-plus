@@ -146,6 +146,40 @@ test('complete synthetic report reconciles trade commission totals', () => {
   assert.deepEqual(data.warnings, []);
 });
 
+test('unstructured sections are retained for on-demand queries', () => {
+  const data = parseIbkrReport(account +
+    'Cash Report,Header,Currency,Starting Cash,Ending Cash\nCash Report,Data,USD,100,120\n');
+  assert.deepEqual(data.sectionRows['Cash Report'], [
+    { Currency: 'USD', 'Starting Cash': '100', 'Ending Cash': '120' }
+  ]);
+});
+
+test('cash details keep individual interest, fee, tax, deposit, dividend and SYEP rows', () => {
+  const text = account + rates +
+    'Interest,Header,Currency,Date,Description,Amount\nInterest,Data,USD,2026-01-07,Interest,0.05\n' +
+    'Fees,Header,Subtitle,Currency,Date,Description,Amount\nFees,Data,Other Fees,USD,2026-01-06,Fee,-0.04\n' +
+    'Withholding Tax,Header,Currency,Date,Description,Amount\nWithholding Tax,Data,USD,2026-01-08,Tax,-0.01\n' +
+    'Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount\n' +
+    'Deposits & Withdrawals,Data,USD,"2026-01-02, 10:00:00",Wire,100\n' +
+    'Deposits & Withdrawals,Data,Total,,,100\n' +
+    'Dividends,Header,Currency,Date,Description,Amount\nDividends,Data,USD,2026-01-05,ABC(US0000000000) Cash Dividend USD 1 per Share,10\n' +
+    'Stock Yield Enhancement Program Securities Lent Interest Details,Header,Currency,Value Date,Code,Interest Paid to Customer\n' +
+    'Stock Yield Enhancement Program Securities Lent Interest Details,Data,USD,2026-01-09,ABC,0.01\n';
+  const data = parseIbkrReport(text);
+  const byCategory = Object.fromEntries(data.cashDetails.map((row) => [row.category, row]));
+  assert.equal(byCategory.interest.amount, 0.05);
+  assert.equal(byCategory.fees.amount, -0.04);
+  assert.equal(byCategory.withholdingTax.amount, -0.01);
+  assert.equal(byCategory.deposits.amount, 100);
+  assert.equal(byCategory.deposits.date, '2026-01-02');
+  assert.equal(byCategory.syep.symbol, 'ABC');
+  assert.equal(byCategory.syep.amount, 0.01);
+  assert.equal(data.cashDetails.some((row) => row.currency === 'Total'), false);
+  assert.equal(data.dividendIncome.rows.length, 1);
+  assert.equal(data.dividendIncome.rows[0].date, '2026-01-05');
+  assert.equal(data.dividendIncome.rows[0].baseAmount, 10);
+});
+
 test('Chinese Activity Statement fields normalize into the existing analytics model', () => {
   const data = parseIbkrReport(chineseReport);
   assert.equal(data.accountInfo.account, 'U00000000');

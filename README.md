@@ -15,9 +15,9 @@ Local-first analytics for Interactive Brokers Activity Statements.
   <a href="package.json"><img src="https://img.shields.io/badge/runtime_dependencies-0-475569?style=flat-square" alt="零运行时依赖" /></a>
 </p>
 
-**[GitHub 仓库](https://github.com/hyperlyz/ibkrstatement-plus)** · **[上游在线演示](https://www.ibkrstatement.site/)** · **[本地运行](#本地运行)** · **[上游项目](https://github.com/G061206/ibkrstatement)**
+**[GitHub 仓库](https://github.com/hyperlyz/ibkrstatement-plus)** · **[本地运行](#本地运行)** · **[上游项目](https://github.com/G061206/ibkrstatement)**
 
-<p>账户总览 · 持仓分析 · 收益归因 · 每日交易 · 多报表合并 · 本机加密存储</p>
+<p>账户总览 · 持仓分析 · 收益归因 · 每日交易 · 多报表合并 · AI 分析 · 本机加密存储</p>
 
 <p><sub>基于 <a href="https://github.com/G061206/ibkrstatement">G061206/ibkrstatement</a> 二次开发 · 感谢原作者与贡献者</sub></p>
 
@@ -27,16 +27,14 @@ Local-first analytics for Interactive Brokers Activity Statements.
 
 把从 Interactive Brokers 导出的 CSV/TXT 放进来，查看净值、持仓、盈亏、佣金和每日交易。你可以合并同一账户不同月份或年份的报表，导出结构化 JSON，或生成一张分享图。
 
-打开网页即可使用。分析报表无需提供券商密码、API Key 或账户连接权限。
+通过本地服务或静态托管打开页面即可使用。核心报表分析不需要券商密码或账户连接权限；可选的 AI 分析需要自行填写兼容 OpenAI 接口的模型 API Key。
 
 本项目基于 [G061206/ibkrstatement](https://github.com/G061206/ibkrstatement) 二次开发，沿用其报表解析、多报表合并和分析界面，并在此基础上增加了加密本地存储、安全加固、单位与摊薄成本等能力。感谢上游作者及所有贡献者的开源工作。
 
 <p align="center">
-  <a href="https://www.ibkrstatement.site/?sample=1">
-    <img src="artifacts/ibkr-analytics-studio-intro.gif" width="100%" alt="IBKR Analytics Studio 产品演示动画：收益、持仓、每日交易与分享图" />
-  </a>
+  <img src="artifacts/dashboard.png" width="100%" alt="IBKR Analytics Plus 账户总览页截图：净值、现金、盈亏、资产配置与 NAV 变化" />
   <br />
-  <sub>演示动画与在线示例来自上游项目，展示早期版本界面；本分支新增功能请以本地运行结果为准。</sub>
+  <sub>账户总览：在本地解析示例报表后展示净值、盈亏、资产配置与 NAV 变化。</sub>
 </p>
 
 ## 核心功能
@@ -48,6 +46,7 @@ Local-first analytics for Interactive Brokers Activity Statements.
 | **绩效分析** | 已实现与未实现盈亏、资产类别分布、主要贡献者、月度收支（悬停查看每月净额与费用）和已实现交易排行 |
 | **每日复盘** | 盈亏日历、交易笔数、成交额，以及按月份筛选、最新在前的逐笔交易流水；悬停单元格可核对列名与原值 |
 | **多 Statement 合并** | 同一账户跨周期合并，追加或移除报表，查看各份来源和汇率 |
+| **AI 分析** | 配置任意 OpenAI 兼容接口后，基于本地精简概览并按需查询持仓与交易明细，多轮解读盈亏来源、持仓风险与收益结构 |
 | **数据核对** | 识别到的 CSV 区块、基础货币汇率、缺失字段与解析诊断 |
 | **本机加密存储** | 用口令加密保存原始报表和解析快照，自动锁定，导出/导入 ZIP 备份 |
 | **设置与安全** | 设置页调整主题、语言、自动保存和自动锁定时间；安全页查看保险库状态、立即锁定、导出备份或清除本机数据 |
@@ -59,9 +58,7 @@ Local-first analytics for Interactive Brokers Activity Statements.
 
 ### 1. 先用示例体验
 
-[在上游示例中打开账户 →](https://www.ibkrstatement.site/?sample=1)
-
-上游示例会载入仓库中的示例报表，你可以切换分析栏目、查看逐笔交易，也可以[直接预览分享图](https://www.ibkrstatement.site/?sample=1&share=1)。该站点运行的是上游版本，不包含本分支的加密本地存储等新增功能；如需体验完整功能，请按下方步骤本地运行。
+按下方[本地运行](#本地运行)启动服务后，打开 [http://127.0.0.1:4187/?sample=1](http://127.0.0.1:4187/?sample=1)。应用会自动载入仓库中的示例报表，你可以切换分析栏目、查看逐笔交易，也可以生成分享图。示例只在当前浏览器内解析；也可以跳过示例，直接导入自己的报表。
 
 ### 2. 导出你的报表
 
@@ -128,12 +125,36 @@ Local-first analytics for Interactive Brokers Activity Statements.
 - 口令本身不会保存；忘记口令将无法恢复已保存的数据。
 - 4 分钟无操作会自动锁定。也可以随时「立即锁定」、删除单份报表、清除全部本机数据，或导出/导入加密 ZIP 备份。
 - 语言、主题、分享名称和分享显示偏好会保存在本机 `localStorage` 中。
-- 应用页面声明 CSP，脚本与网络请求仅允许同源加载；本地服务器还会发送 `X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`，避免页面被嵌入或泄露来源地址。
+- 应用页面声明 CSP：脚本仅允许同源加载，网络请求允许同源与 HTTPS（供用户配置的 AI 接口使用）；本地服务器还会发送 `X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`，避免页面被嵌入或泄露来源地址。
+- 本地服务器提供 `/api/ai/chat/completions` 同源代理，仅监听 `127.0.0.1`，拒绝非本机来源的请求，且只转发到你配置的接口；它不保存请求内容或 API Key。
+- AI 分析是可选功能：只有点击「发送」时，当前报表的精简概览（不含账户编号、姓名和逐笔原始记录）和对话内容才会发送到你配置的模型服务；启用按需查询时，被查询的本地数据切片也会作为工具结果发送给该服务。API Key 默认只保存在内存中，勾选「保存在此浏览器」后才会写入 `localStorage`，共享设备请勿保存。
 - 点击导出时，浏览器会在本地生成 JSON、PNG 或 ZIP。JSON 包含账户信息与交易明细，分享前请检查内容。
 - 分享图支持隐藏姓名与期末净值，账户编号会做遮罩处理。
 - 加密保护的是浏览器静态存储。它不能防御页面代码被篡改（XSS）、恶意浏览器扩展，或已经能控制本机账户的攻击者。请只从可信来源打开应用。
 
 你也可以克隆仓库，在自己的电脑上运行。使用在线版本时，浏览器仍会请求页面资源和你主动载入的示例文件。
+
+## AI 分析（可选）
+
+<p align="center">
+  <img src="artifacts/ai-analysis.png" width="92%" alt="AI 分析页面截图：基于本地报表的问答、Markdown 表格、工具查询轨迹与 token 用量" />
+  <br />
+  <sub>AI 分析页：本地精简概览 + 按需查询，回答以 Markdown 表格呈现，并显示本回合 token 用量（示例报表与演示回复，仅用于展示界面）。</sub>
+</p>
+
+1. 打开「AI 分析」页，填写 OpenAI 兼容接口的 API 地址、模型名和 API Key，例如 `https://api.deepseek.com/v1` + `deepseek-chat`。
+2. 点击「测试连接」会在发送报表摘要前先发一个最小的 `ping` 请求，验证地址、Key 和模型是否可用，并显示耗时；测试使用当前表单里的值，无需先保存。
+3. 默认只在当前页面内存中保存 Key；勾选「保存在此浏览器」后才会写入 `localStorage`。
+4. 点击发送后，应用会在本地生成精简概览（按市值的前 12 大持仓、最近 12 个月、最近 14 个交易日，以及净值、盈亏、配置和交易汇总），连同按 token 预算裁剪的对话历史一起发送给该接口，支持多轮追问和流式输出。
+5. 默认开启「允许按需查询本地数据」：模型可以先调用只读查询工具（持仓与单标的详情、按标的盈亏贡献排名、已平仓标的、逐笔交易、股息汇总与逐笔发放、利息/费用/代扣税/出入金/外汇/SYEP 明细、月度与每日序列、净值变化、资产与币种配置、汇率、数据覆盖情况），应用在浏览器内执行后把结果回填给模型；现金报告、赠与活动、金融工具信息等其余已解析区块可通过 `list_section_rows` 按区块名查询。账户身份区块（Account Information）不会暴露给模型。查询结果仅发往你配置的模型服务；关闭该开关即回到只发送精简概览的模式。不支持工具调用的接口会自动回退。
+6. 每条助手回复下方显示本回合消耗的 token 总数（工具调用的多轮请求会累加）；悬停可查看输出、缓存未命中输入和缓存命中输入。接口未返回 usage 时不显示该徽标。
+
+注意：
+
+- 通过 `npm run serve` 本地运行时，请求会自动走同源代理（`/api/ai/chat/completions`），因此**不要求服务商支持 CORS**，腾讯 TokenHub 等网关也能直接使用。
+- 部署到 GitHub Pages 等纯静态托管时没有后端，代理不可用，页面会自动回退为浏览器直连；此时服务商仍需允许跨域请求（CORS）。
+- 发送的精简概览不包含账户编号、姓名和逐笔原始记录，但包含持仓标的、市值和盈亏金额；按需查询可能发送更细的本地数据，请自行评估隐私。
+- AI 输出可能有误，请以报表数据为准，不构成投资建议。
 
 ## 本地运行
 
@@ -226,8 +247,9 @@ PORT=4188 npm run serve
 
 ```text
 ibkrstatement-plus/
-├── src/          # 解析、合并、编码识别、加密存储、界面与中英文文案
+├── src/          # 解析、合并、编码识别、加密存储、AI 分析、界面与中英文文案
 ├── assets/       # 样式、图标与品牌资源
+├── artifacts/    # README 截图与演示素材
 ├── samples/      # 示例报表
 ├── tests/        # 解析、界面、加密与自动锁定回归测试
 ├── e2e/          # headless Chrome 端到端测试
@@ -244,7 +266,7 @@ npm test
 npm run test:e2e   # 需要本机安装 Chrome，或通过 CHROME_PATH 指定
 ```
 
-测试覆盖合并排序与冲突、重复报表、周期快照、汇率换算、佣金口径、缺失盈亏、股息归属、单位成本与摊薄成本、界面与分享图文案、HTML 转义，以及密钥派生、AES-GCM 加解密、加密 ZIP 备份、自动锁定和解锁/清除的完整 E2E 流程。
+测试覆盖合并排序与冲突、重复报表、周期快照、汇率换算、佣金口径、缺失盈亏、股息归属、单位成本与摊薄成本、现金流与费用明细解析、界面与分享图文案、HTML 转义、AI 摘要生成、上下文裁剪、SSE 流式解析与多轮对话历史、token 用量统计与缓存计价字段、本地查询工具与工具调用循环、同源代理转发与跨源拒绝，以及密钥派生、AES-GCM 加解密、加密 ZIP 备份、自动锁定、AI 代理流式输出/工具查询/静态托管回退和解锁/清除的完整 E2E 流程。
 
 部署时将仓库作为静态站点发布即可。仓库已提供 Vercel 配置；部署到其他静态服务器时，保留 `index.html`、`src/`、`assets/` 和需要使用的 `samples/`，以及 `robots.txt`、`sitemap.xml`。服务需正确提供 JavaScript 模块的 MIME 类型。
 
@@ -257,7 +279,7 @@ npm run test:e2e   # 需要本机安装 Chrome，或通过 CHROME_PATH 指定
 
 感谢上游作者及所有贡献者将这些工作以 MIT License 开源。本仓库沿用同一许可证，并保留 `LICENSE` 中的原始版权声明。
 
-本分支在上游基础上的主要变化：加密本地存储与自动锁定、设置与安全页、CSP 等安全加固、单位成本与摊薄成本、交易与图表交互优化、扩展的中文报表解析，以及单元测试与 headless Chrome 端到端测试。
+本分支在上游基础上的主要变化：加密本地存储与自动锁定、设置与安全页、CSP 等安全加固、单位成本与摊薄成本、AI 分析（同源代理、按需查询、token 用量与 Markdown 表格）、交易与图表交互优化、扩展的中文报表解析，以及单元测试与 headless Chrome 端到端测试。
 
 ## 参与改进
 

@@ -6,6 +6,7 @@ import { parseIbkrReport, parseIbkrReports } from '../src/parser.js';
 import { isChineseIbkrReport } from '../src/reportLanguage.js';
 import { decodeReportFile } from '../src/encoding.js';
 import { translate } from '../src/i18n.js';
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion } from '../src/ai.js';
 import { account, stockRoundTrip, rates, forex, completeReport, chineseReport } from './fixtures.js';
 import { january, february } from './merge-fixtures.js';
 
@@ -24,7 +25,8 @@ function appHarness(language = 'en') {
     localStorage: { getItem: key => key === 'ibkr-analytics-language' ? language : null, setItem() {} },
     requestAnimationFrame() {},
     Image: class { set src(value) { this.onload(); } },
-    parseIbkrReport, parseIbkrReports, isChineseIbkrReport, decodeReportFile, translate
+    parseIbkrReport, parseIbkrReports, isChineseIbkrReport, decodeReportFile, translate,
+    buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion
   });
   const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8').replace(/^import .+;\r?$/gm, '');
   vm.runInContext(source, sandbox);
@@ -140,6 +142,48 @@ test('all five dashboards, upload and share controls are fully English', () => {
   app.render();
   assertEnglish(app.root.innerHTML);
   assert.match(app.root.innerHTML, /Share image preview/);
+});
+
+test('AI assistant tab renders localized conversation and configuration UI', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  app.state.activeTab = 'ai';
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.match(app.root.innerHTML, /AI Assistant/);
+  assert.match(app.root.innerHTML, /Connection settings/);
+  assert.match(app.root.innerHTML, /Preview the base summary \(excludes the conversation and query results\)/);
+  assert.match(app.root.innerHTML, /&quot;symbol&quot;: &quot;ABC&quot;/);
+  app.state.language = 'zh';
+  app.render();
+  assert.match(app.root.innerHTML, /AI 助手/);
+  assert.match(app.root.innerHTML, /连接设置/);
+});
+
+test('AI assistant messages show total tokens with a cache breakdown on hover', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  app.state.ai.messages = [
+    { role: 'user', content: '如何？' },
+    {
+      role: 'assistant',
+      content: 'answer',
+      usage: {
+        totalTokens: 1234,
+        outputTokens: 456,
+        cacheMissInputTokens: 500,
+        cacheHitInputTokens: 278
+      }
+    }
+  ];
+  app.state.activeTab = 'ai';
+  app.render();
+  const html = app.root.innerHTML;
+  assert.match(html, />1,234 tokens</);
+  assert.match(html, /This turn 1,234 tokens/);
+  assert.match(html, /Output 456/);
+  assert.match(html, /Cache-miss input 500/);
+  assert.match(html, /Cache-hit input 278/);
 });
 
 test('empty pages and missing P/L diagnostics are English with unknown values', () => {

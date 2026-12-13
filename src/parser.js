@@ -25,7 +25,9 @@ const SECTION_ALIASES = new Map([
   ["外汇损益明细", "Forex P/L Details"],
   ["基础货币汇率", "Base Currency Exchange Rate"],
   ["基础货币兑换率", "Base Currency Exchange Rate"],
-  ["股票收益提升计划证券出借赚取费用详情", "Stock Yield Enhancement Program Securities Lent Interest Details"]
+  ["股票收益提升计划证券出借赚取费用详情", "Stock Yield Enhancement Program Securities Lent Interest Details"],
+  ["存款和取款", "Deposits & Withdrawals"],
+  ["代扣税款", "Withholding Tax"]
 ]);
 
 const HEADER_ALIASES = new Map([
@@ -163,6 +165,7 @@ function parseSections(sections) {
   const accountInfo = parseAccountInfo(sections);
   const exchangeRates = parseExchangeRates(sections, accountInfo.baseCurrency);
   const dividendIncome = parseDividendIncome(sections, exchangeRates);
+  const cashDetails = parseCashDetails(sections, exchangeRates, accountInfo.baseCurrency);
   const tradeSummary = analyzeTrades(sections.Trades, exchangeRates);
   const tradeDetails = parseTradeDetails(sections.Trades, exchangeRates);
   const positions = applyPositionMetrics(
@@ -191,6 +194,7 @@ function parseSections(sections) {
     navChange,
     plSummary,
     dividendIncome,
+    cashDetails,
     positions,
     closedPositions,
     monthlySummary,
@@ -200,6 +204,7 @@ function parseSections(sections) {
     currencyExposure,
     tradeSummary,
     tradeDetails,
+    sectionRows: buildSectionRows(sections),
     sectionStats: Object.fromEntries(
       Object.entries(sections).map(([name, rows]) => [name, rows.length])
     ),
@@ -263,7 +268,7 @@ export function parseIbkrReports(sources) {
       error.period = statement.data.accountInfo.period || "";
       throw error;
     }
-    for (const section of ["Trades", "Dividends", "Interest", "Fees", "Forex P/L Details", "Stock Yield Enhancement Program Securities Lent Interest Details"]) {
+    for (const section of ["Trades", "Dividends", "Interest", "Fees", "Withholding Tax", "Deposits & Withdrawals", "Forex P/L Details", "Stock Yield Enhancement Program Securities Lent Interest Details"]) {
       for (const row of statement.sections[section] || []) {
         const date = parseDate(row["Date/Time"] || row.Date || row["Value Date"]);
         if (!date) continue;
@@ -301,7 +306,12 @@ export function parseIbkrReports(sources) {
     const unrealized = latest.data.plSummary[key].unrealized;
     return [key, { realized, unrealized, total: sum([realized, unrealized]) }];
   }));
-  const dividendIncome = { bySymbol: {}, bySymbolBase: {}, total: sum(reports.map(r => r.dividendIncome.total)) };
+  const dividendIncome = {
+    bySymbol: {},
+    bySymbolBase: {},
+    total: sum(reports.map(r => r.dividendIncome.total)),
+    rows: reports.flatMap(r => r.dividendIncome.rows || []).sort((a, b) => a.date.localeCompare(b.date))
+  };
   for (const report of reports) {
     for (const field of ["bySymbol", "bySymbolBase"]) {
       for (const [symbol, value] of Object.entries(report.dividendIncome[field])) {
@@ -342,10 +352,18 @@ export function parseIbkrReports(sources) {
   };
   const period = `${new Date(first.range.start).toISOString().slice(0, 10)} - ${new Date(latest.range.end).toISOString().slice(0, 10)}`;
   const tradeDetails = reports.flatMap(r => r.tradeDetails).sort((a, b) => a.dateTime.localeCompare(b.dateTime));
+  const sectionRows = {};
+  for (const report of reports) {
+    for (const [name, rows] of Object.entries(report.sectionRows || {})) {
+      (sectionRows[name] ||= []).push(...rows);
+    }
+  }
   return {
     ...latest.data,
     accountInfo: { ...latest.data.accountInfo, period },
     nav: { ...latest.data.nav, rateOfReturn }, navChange, plSummary, dividendIncome,
+    cashDetails: reports.flatMap(r => r.cashDetails || []).sort((a, b) => a.date.localeCompare(b.date)),
+    sectionRows,
     positions: applyPositionMetrics(latest.data.positions, dividendIncome, tradeDetails), closedPositions,
     tickerPL: analyzeTickerPL(closedPositions), tradeSummary,
     tradeDetails,
@@ -846,10 +864,11 @@ function parseOpenPositions(rows = [], exchangeRates) {
 function parseDividendIncome(sections, exchangeRates) {
   const bySymbol = {};
   const bySymbolBase = {};
+  const rows = [];
   let total = 0;
 
   for (const row of sections.Dividends || []) {
-    if (row.Currency === "Total") continue;
+    if (String(row.Currency || "").startsWith("Total")) continue;
 
     const symbol = parseDividendSymbol(row);
     if (!symbol) continue;
@@ -858,17 +877,120 @@ function parseDividendIncome(sections, exchangeRates) {
     const value = toNumber(row.Amount);
     if (!value) continue;
     const baseValue = value * getRate(exchangeRates, currency);
+    const date = parseDate(row.Date);
 
     bySymbol[symbol] = (bySymbol[symbol] || 0) + value;
     bySymbolBase[symbol] = (bySymbolBase[symbol] || 0) + baseValue;
     total += baseValue;
+    rows.push({
+      date: date ? dateKey(date) : "",
+      month: date ? monthKey(date) : "",
+      symbol,
+      currency,
+      description: String(row.Description || "").trim(),
+      amount: value,
+      baseAmount: baseValue
+    });
   }
 
   return {
     bySymbol,
     bySymbolBase,
-    total
+    total,
+    rows: rows.sort((a, b) => a.date.localeCompare(b.date))
   };
+}
+
+const STRUCTURED_SECTIONS = new Set([
+  "Account Information",
+  "Statement",
+  "Trades",
+  "Open Positions",
+  "Dividends",
+  "Interest",
+  "Fees",
+  "Withholding Tax",
+  "Deposits & Withdrawals",
+  "Forex P/L Details",
+  "Stock Yield Enhancement Program Securities Lent Interest Details",
+  "Realized & Unrealized Performance Summary",
+  "Net Asset Value",
+  "Change in NAV",
+  "Base Currency Exchange Rate"
+]);
+
+function buildSectionRows(sections) {
+  const result = {};
+  for (const [name, rows] of Object.entries(sections)) {
+    if (STRUCTURED_SECTIONS.has(name) || !Array.isArray(rows) || !rows.length) continue;
+    const cleaned = [];
+    for (const row of rows) {
+      if (row.DataDiscriminator === "Header") continue;
+      const entry = {};
+      for (const [key, value] of Object.entries(row)) {
+        if (!key || key === name || key === "Header" || key === "DataDiscriminator" || value === "") continue;
+        entry[key] = value;
+      }
+      if (Object.keys(entry).length) cleaned.push(entry);
+    }
+    if (cleaned.length) result[name] = cleaned;
+  }
+  return result;
+}
+
+const CASH_DETAIL_SPECS = [
+  { category: "interest", section: "Interest", dateKeys: ["Date"], amountKeys: ["Amount"] },
+  { category: "fees", section: "Fees", dateKeys: ["Date"], amountKeys: ["Amount"] },
+  { category: "withholdingTax", section: "Withholding Tax", dateKeys: ["Date"], amountKeys: ["Amount"] },
+  { category: "deposits", section: "Deposits & Withdrawals", dateKeys: ["Settle Date", "Date"], amountKeys: ["Amount"] },
+  { category: "forex", section: "Forex P/L Details", dateKeys: ["Date", "Report Date"], amountKeys: ["Realized P/L"] },
+  {
+    category: "syep",
+    section: "Stock Yield Enhancement Program Securities Lent Interest Details",
+    dateKeys: ["Value Date", "Date"],
+    amountKeys: ["Interest Paid to Customer"],
+    symbolKeys: ["Code", "Symbol"]
+  }
+];
+
+function firstPresent(row, keys) {
+  for (const key of keys) {
+    if (row[key] !== undefined && row[key] !== "") return row[key];
+  }
+  return "";
+}
+
+function parseCashDetails(sections, exchangeRates, baseCurrency) {
+  const details = [];
+
+  for (const spec of CASH_DETAIL_SPECS) {
+    for (const row of sections[spec.section] || []) {
+      if (row.DataDiscriminator === "Header") continue;
+      const rawCurrency = String(row.Currency || "");
+      if (!rawCurrency || rawCurrency.startsWith("Total")) continue;
+
+      const date = parseDate(firstPresent(row, spec.dateKeys));
+      if (!date) continue;
+      const currency = currencyCode(rawCurrency);
+      const rate = currency === baseCurrency ? 1 : exchangeRates[currency];
+      const amount = toNumber(firstPresent(row, spec.amountKeys));
+      if (!Number.isFinite(amount)) continue;
+
+      details.push({
+        category: spec.category,
+        date: dateKey(date),
+        month: monthKey(date),
+        currency,
+        symbol: String(firstPresent(row, spec.symbolKeys || ["Symbol", "Code"]) || "").trim(),
+        description: String(row.Description || row.Subtitle || "").trim(),
+        amount,
+        baseAmount: Number.isFinite(rate) && rate > 0 ? amount * rate : null,
+        exchangeRate: Number.isFinite(rate) && rate > 0 ? rate : null
+      });
+    }
+  }
+
+  return details.sort((a, b) => a.date.localeCompare(b.date));
 }
 
 function applyPositionMetrics(positions, dividendIncome, tradeDetails = []) {
