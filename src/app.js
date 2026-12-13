@@ -1,10 +1,10 @@
-import { translate } from "./i18n.js?v=1.0.0";
-import { decodeReportFile } from "./encoding.js?v=1.0.0";
-import { parseIbkrReports } from "./parser.js?v=1.0.0";
-import { createIdleTimer } from "./autoLock.js?v=1.0.0";
-import { createVaultService } from "./vault.js?v=1.0.0";
-import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, testChatConnection } from "./ai.js?v=1.0.0";
-import { createIndexedDbStore } from "./vaultStore.js?v=1.0.0";
+import { translate } from "./i18n.js?v=1.0.1";
+import { decodeReportFile } from "./encoding.js?v=1.0.1";
+import { parseIbkrReports } from "./parser.js?v=1.0.1";
+import { createIdleTimer } from "./autoLock.js?v=1.0.1";
+import { createVaultService } from "./vault.js?v=1.0.1";
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, testChatConnection } from "./ai.js?v=1.0.1";
+import { createIndexedDbStore } from "./vaultStore.js?v=1.0.1";
 
 const app = document.querySelector("#app");
 
@@ -2682,7 +2682,7 @@ async function loadSample() {
   state.importing = true;
   render();
   try {
-    const response = await fetch("./samples/ibkr-sample-demo.csv?v=1.0.0");
+    const response = await fetch("./samples/ibkr-sample-demo.csv?v=1.0.1");
     if (!response.ok) throw new Error("sample unavailable");
     const text = await response.text();
     if (revision !== state.importRevision) return;
