@@ -91,6 +91,20 @@ test('gaps and missing TWR suppress compounded return while a real zero stays ze
   assert.equal(zero.nav.rateOfReturn, 0);
 });
 
+test('weekend-only gaps keep TWR chain while weekday gaps still suppress it', () => {
+  const friday = mergeStatement({ period: '2026-01-05 - 2026-01-09', date: '2026-01-07' });
+  const monday = mergeStatement({ period: '2026-01-12 - 2026-01-30', date: '2026-01-15', twr: '-5%' });
+  const weekendOnly = parseIbkrReports([source(friday), source(monday)]);
+  assert.equal(weekendOnly.mergeInfo.hasGaps, false);
+  near(weekendOnly.nav.rateOfReturn, 4.5);
+  assert.ok(!weekendOnly.warnings.includes('mergePeriodGaps'));
+
+  const tuesday = mergeStatement({ period: '2026-01-13 - 2026-01-30', date: '2026-01-15' });
+  const weekdayGap = parseIbkrReports([source(friday), source(tuesday)]);
+  assert.equal(weekdayGap.mergeInfo.hasGaps, true);
+  assert.equal(weekdayGap.nav.rateOfReturn, null);
+});
+
 test('unknown P/L propagates, and latest empty holdings do not resurrect old positions', () => {
   const noPl = january.split('\n').filter(line => !line.startsWith('Realized & Unrealized')).join('\n');
   const latest = february.split('\n').filter(line => !line.startsWith('Open Positions,Data')).join('\n');

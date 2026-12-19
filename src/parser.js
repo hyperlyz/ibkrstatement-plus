@@ -284,8 +284,10 @@ export function parseIbkrReports(sources) {
   statements.sort((a, b) => a.range.start - b.range.start);
   let hasGaps = false;
   for (let index = 1; index < statements.length; index += 1) {
-    if (statements[index].range.start <= statements[index - 1].range.end) throw new ReportError("mergeOverlappingPeriods");
-    if (statements[index].range.start !== statements[index - 1].range.end + 86400000) hasGaps = true;
+    const previousEnd = statements[index - 1].range.end;
+    const nextStart = statements[index].range.start;
+    if (nextStart <= previousEnd) throw new ReportError("mergeOverlappingPeriods");
+    if (nextStart > previousEnd + 86400000 && hasMissingWeekday(previousEnd, nextStart)) hasGaps = true;
   }
   const first = statements[0];
   const latest = statements.at(-1);
@@ -447,6 +449,14 @@ function parsePeriodDay(value) {
   const time = Date.UTC(year, month, date);
   const result = new Date(time);
   return result.getUTCFullYear() === year && result.getUTCMonth() === month && result.getUTCDate() === date ? time : null;
+}
+
+function hasMissingWeekday(previousEnd, nextStart) {
+  for (let day = previousEnd + 86400000; day < nextStart; day += 86400000) {
+    const weekday = new Date(day).getUTCDay();
+    if (weekday !== 0 && weekday !== 6) return true;
+  }
+  return false;
 }
 
 export function parseStatementPeriod(value) {
