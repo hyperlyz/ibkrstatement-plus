@@ -2915,7 +2915,7 @@ function buildLegacyShareModel(data) {
     totalPl: totalPl.total,
     realizedPl: totalPl.realized,
     unrealizedPl: totalPl.unrealized,
-    twr: data.nav.rateOfReturn,
+    returnRate: safePercent(totalPl.total, data.nav.total),
     positions: data.positions.length,
     sections: Object.keys(data.sectionStats).length,
     allocation: buildPortfolioAllocation(data),
@@ -3064,10 +3064,10 @@ function drawLegacyShareHero(ctx, x, y, width, height, model, theme, options = {
 
 function drawLegacyShareTopReturn(ctx, model, theme, x, y, width, options = {}) {
   const size = options.size || 126;
-  drawLegacyShareText(ctx, formatSignedPercent(model.twr), x + width, y + 8, {
+  drawLegacyShareText(ctx, formatSignedPercent(model.returnRate), x + width, y + 8, {
     size,
     weight: 860,
-    color: legacyShareValueColor(model.twr, theme),
+    color: legacyShareValueColor(model.returnRate, theme),
     align: "right"
   });
 }

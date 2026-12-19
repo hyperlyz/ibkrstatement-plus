@@ -363,6 +363,7 @@ test('landscape and portrait share text use the selected language and preserve u
     assert.doesNotMatch(texts.join('\n'), /\p{Script=Han}/u);
     assert.ok(texts.includes('Ending NAV'));
     assert.ok(texts.includes('Total P/L'));
+    assert.ok(texts.includes('+5.90%'));
   }
   app.state.language = 'zh';
   app.applyLanguage();
