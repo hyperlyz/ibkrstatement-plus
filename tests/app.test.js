@@ -7,6 +7,8 @@ import { isChineseIbkrReport } from '../src/reportLanguage.js';
 import { decodeReportFile } from '../src/encoding.js';
 import { translate } from '../src/i18n.js';
 import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion, stripToolCallMarkup } from '../src/ai.js';
+import { computeHoldingsChanges, normalizeCik } from '../src/institutions.js';
+import { etfAliasZh, institutionAliasZh, resolveInstitutionQuery, securityAliasZh } from '../src/aliases.js';
 import { account, stockRoundTrip, rates, forex, completeReport, chineseReport } from './fixtures.js';
 import { january, february } from './merge-fixtures.js';
 
@@ -26,7 +28,9 @@ function appHarness(language = 'en') {
     requestAnimationFrame() {},
     Image: class { set src(value) { this.onload(); } },
     parseIbkrReport, parseIbkrReports, isChineseIbkrReport, decodeReportFile, translate,
-    buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion, stripToolCallMarkup
+    buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, streamChatCompletion, stripToolCallMarkup,
+    computeHoldingsChanges, normalizeCik,
+    etfAliasZh, institutionAliasZh, resolveInstitutionQuery, securityAliasZh
   });
   const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8').replace(/^import .+;\r?$/gm, '');
   vm.runInContext(source, sandbox);
@@ -127,6 +131,473 @@ test('reset cancels a pending import and a failed read leaves append data intact
   assert.equal(app.state.data, original);
   assert.match(app.root.innerHTML, /Unable to read/);
   assert.equal(app.state.importing, false);
+});
+
+test('institutions 13F tracker seeds a default watchlist of well-known institutions', () => {
+  const app = appHarness('en');
+  assert.equal(
+    app.state.institutions.watchlist.map((item) => item.cik).join(','),
+    '0001067983,0001350694,0001037389,0001423053,0001649339'
+  );
+});
+
+test('institutions 13F tracker renders watchlist, search and holdings in both languages', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  const current = [
+    { issuer: 'APPLE INC', titleOfClass: 'COM', cusip: '037833100', shares: 150, value: 1500, weightPct: 60, putCall: '' },
+    { issuer: 'MICROSOFT CORP', titleOfClass: 'COM', cusip: '594918104', shares: 50, value: 1000, weightPct: 40, putCall: '' }
+  ];
+  const prior = [
+    { issuer: 'APPLE INC', titleOfClass: 'COM', cusip: '037833100', shares: 100, value: 1200, weightPct: 75, putCall: '' },
+    { issuer: 'NVIDIA CORP', titleOfClass: 'COM', cusip: '67066G104', shares: 20, value: 400, weightPct: 25, putCall: '' }
+  ];
+  const changes = computeHoldingsChanges(current, prior);
+  app.state.activeTab = 'institutions';
+  app.state.institutions = {
+    subTab: 'holdings',
+    query: 'bridgewater',
+    searched: true,
+    searching: false,
+    results: [{ cik: '0001350694', name: 'BRIDGEWATER ASSOCIATES LP' }],
+    watchlist: [{ cik: '0001350694', name: 'BRIDGEWATER ASSOCIATES LP' }],
+    selectedCik: '0001350694',
+    selectedName: 'BRIDGEWATER ASSOCIATES LP',
+    filings: [
+      { accessionNumber: '0001350694-26-000001', filingDate: '2026-02-10', reportDate: '2025-12-31' },
+      { accessionNumber: '0001350694-25-000005', filingDate: '2025-11-10', reportDate: '2025-09-30' }
+    ],
+    accession: '0001350694-26-000001',
+    loading: false,
+    error: '',
+    holdings: changes.holdings,
+    exited: changes.exited,
+    summary: { totalValue: 2500, holdingsCount: 2, top10Pct: 100 },
+    priorReportDate: '2025-09-30',
+    events: [
+      {
+        form: 'SC 13D',
+        filingDate: '2026-02-20',
+        accessionNumber: '0001350694-26-000002',
+        description: 'SC 13D',
+        url: 'https://www.sec.gov/Archives/edgar/data/1350694/000135069426000002/0001350694-26-000002-index.htm',
+        detail: { issuer: 'APPLE INC', ticker: 'AAPL', owner: '', classOfSecurities: 'COM', eventDate: '', direction: 'stake', shares: 1234567, sharesAcquired: 0, sharesDisposed: 0, percent: 5.2, transactions: [] },
+        detailLoading: false,
+        detailError: ''
+      },
+      {
+        form: '4',
+        filingDate: '2026-02-15',
+        accessionNumber: '0001350694-26-000004',
+        description: 'FORM 4',
+        url: 'https://www.sec.gov/Archives/edgar/data/1350694/000135069426000004/0001350694-26-000004-index.htm',
+        detail: {
+          issuer: 'NVIDIA CORP',
+          ticker: 'NVDA',
+          owner: 'DOE JANE',
+          direction: 'mixed',
+          shares: 1500,
+          sharesAcquired: 500,
+          sharesDisposed: 1000,
+          transactions: [
+            { securityTitle: 'Common Stock', date: '2026-02-14', code: 'P', direction: 'acquired', shares: 500, price: 120.5 },
+            { securityTitle: 'Common Stock', date: '2026-02-14', code: 'S', direction: 'disposed', shares: 1000, price: 121 }
+          ]
+        },
+        detailLoading: false,
+        detailError: ''
+      },
+      {
+        form: 'SC 13G/A',
+        filingDate: '2026-02-12',
+        accessionNumber: '0001350694-26-000003',
+        description: 'SC 13G/A',
+        url: 'https://www.sec.gov/Archives/edgar/data/1350694/000135069426000003/0001350694-26-000003-index.htm'
+      }
+    ],
+    eventsLoading: false
+  };
+  app.state.etf = {
+    fund: 'ARKK',
+    loading: false,
+    error: '',
+    data: {
+      fund: 'ARKK',
+      name: 'ARK Innovation ETF',
+      asOf: '03/27/2026',
+      holdings: [
+        { company: 'TESLA INC', ticker: 'TSLA', cusip: '88160R101', shares: 1000, value: 250000, weightPct: 83.33 }
+      ],
+      summary: { totalValue: 250000, holdingsCount: 1, top10Pct: 100 }
+    }
+  };
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.match(app.root.innerHTML, /Institutional Holdings \(13F\)/);
+  assert.match(app.root.innerHTML, /Institutional holdings/);
+  assert.match(app.root.innerHTML, /Daily ETF holdings/);
+  assert.match(app.root.innerHTML, /BRIDGEWATER ASSOCIATES LP/);
+  assert.match(app.root.innerHTML, /QoQ shares/);
+  assert.match(app.root.innerHTML, /New/);
+  assert.match(app.root.innerHTML, /Exited positions/);
+  assert.match(app.root.innerHTML, /NVIDIA CORP/);
+  assert.match(app.root.innerHTML, /Recent disclosures/);
+  assert.match(app.root.innerHTML, /SC 13D/);
+  assert.match(app.root.innerHTML, /View filing/);
+  assert.match(app.root.innerHTML, /All 3/);
+  assert.match(app.root.innerHTML, /Form 4 1/);
+  assert.match(app.root.innerHTML, /13D\/13G 2/);
+  assert.match(app.root.innerHTML, /Parse all/);
+  assert.match(app.root.innerHTML, /event-issuer">APPLE INC</);
+  assert.match(app.root.innerHTML, /event-ticker">AAPL</);
+  assert.match(app.root.innerHTML, /Stake disclosure/);
+  assert.match(app.root.innerHTML, /<em>Owned shares<\/em><strong>1,234,567<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>Stake %<\/em><strong>5\.20%<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>Category<\/em><strong>COM<\/strong>/);
+  assert.match(app.root.innerHTML, /event-direction warning">Mixed/);
+  assert.match(app.root.innerHTML, /<em>Acquired<\/em><strong>500<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>Disposed<\/em><strong>1,000<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>Reporting owner<\/em><strong>DOE JANE<\/strong>/);
+  assert.match(app.root.innerHTML, /class="event-item tone-warning"/);
+  const nvdaStart = app.root.innerHTML.indexOf('NVIDIA CORP');
+  const nvdaHead = app.root.innerHTML.slice(nvdaStart, app.root.innerHTML.indexOf('event-transactions', nvdaStart));
+  assert.match(nvdaHead, /event-detail-fields/);
+  assert.match(nvdaHead, /<em>Reporting owner<\/em><strong>DOE JANE<\/strong>/);
+  assert.match(nvdaHead, /event-direction warning">Mixed/);
+  assert.match(app.root.innerHTML, /Transactions/);
+  assert.match(app.root.innerHTML, /event-tx-code">P</);
+  assert.match(app.root.innerHTML, /event-tx-direction positive">Buy</);
+  assert.match(app.root.innerHTML, /event-tx-direction negative">Sell</);
+  assert.match(app.root.innerHTML, /<td class="numeric">120\.50<\/td>/);
+  assert.match(app.root.innerHTML, /Parse details/);
+  assert.doesNotMatch(app.root.innerHTML, /TESLA INC/);
+
+  app.state.institutions.subTab = 'etf';
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.match(app.root.innerHTML, /Daily ETF holdings/);
+  assert.match(app.root.innerHTML, /ARK Innovation ETF/);
+  assert.match(app.root.innerHTML, /TESLA INC/);
+  assert.match(app.root.innerHTML, /Weight/);
+  assert.doesNotMatch(app.root.innerHTML, /BRIDGEWATER ASSOCIATES LP/);
+
+  app.state.institutions.subTab = 'holdings';
+  app.state.language = 'zh';
+  app.render();
+  assert.match(app.root.innerHTML, /机构持仓追踪/);
+  assert.match(app.root.innerHTML, /关注列表/);
+  assert.match(app.root.innerHTML, /清仓标的/);
+  assert.match(app.root.innerHTML, /近期披露事件/);
+  assert.match(app.root.innerHTML, /桥水基金/);
+  assert.match(app.root.innerHTML, /苹果/);
+  assert.match(app.root.innerHTML, /微软/);
+  assert.match(app.root.innerHTML, /英伟达/);
+  assert.match(app.root.innerHTML, /全部 3/);
+  assert.match(app.root.innerHTML, /解析全部/);
+  assert.match(app.root.innerHTML, /event-issuer">APPLE INC</);
+  assert.match(app.root.innerHTML, /event-alias">苹果</);
+  assert.match(app.root.innerHTML, /持股披露/);
+  assert.match(app.root.innerHTML, /<em>持股数<\/em><strong>1,234,567<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>持股占比<\/em><strong>5\.20%<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>类别<\/em><strong>COM<\/strong>/);
+  assert.match(app.root.innerHTML, /买卖混合/);
+  assert.match(app.root.innerHTML, /<em>买入股数<\/em><strong>500<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>卖出股数<\/em><strong>1,000<\/strong>/);
+  assert.match(app.root.innerHTML, /<em>申报人<\/em><strong>DOE JANE<\/strong>/);
+  assert.match(app.root.innerHTML, /交易明细/);
+  assert.match(app.root.innerHTML, /event-tx-code">S</);
+  assert.match(app.root.innerHTML, /event-tx-direction negative">卖出</);
+  assert.match(app.root.innerHTML, /<th class="numeric">价格<\/th>/);
+  assert.match(app.root.innerHTML, /解析明细/);
+
+  app.state.institutions.subTab = 'etf';
+  app.render();
+  assert.match(app.root.innerHTML, /ETF 每日持仓/);
+  assert.match(app.root.innerHTML, /特斯拉/);
+  assert.match(app.root.innerHTML, /方舟创新ETF/);
+
+  app.state.language = 'en';
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.doesNotMatch(app.root.innerHTML, /桥水基金|苹果|特斯拉/);
+});
+
+test('institution holdings, exited positions and ETF tables paginate ten rows per page', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  const makeRows = (prefix, count) => Array.from({ length: count }, (_, index) => ({
+    issuer: `${prefix} ${index + 1}`,
+    titleOfClass: 'COM',
+    cusip: `C${String(index + 1).padStart(8, '0')}`,
+    shares: 100,
+    value: 1000 - index,
+    weightPct: 1,
+    putCall: '',
+    changeStatus: 'unknown',
+    changeShares: null
+  }));
+  app.state.activeTab = 'institutions';
+  app.state.institutions = {
+    subTab: 'holdings',
+    query: '',
+    searched: false,
+    searching: false,
+    results: [],
+    watchlist: [],
+    selectedCik: '0001350694',
+    selectedName: 'BRIDGEWATER ASSOCIATES LP',
+    filings: [{ accessionNumber: '0001350694-26-000001', filingDate: '2026-02-10', reportDate: '2025-12-31' }],
+    accession: '0001350694-26-000001',
+    loading: false,
+    error: '',
+    holdings: makeRows('HOLDING', 23),
+    exited: makeRows('EXITED', 12),
+    summary: { totalValue: 23000, holdingsCount: 23, top10Pct: 50 },
+    priorReportDate: '',
+    events: [],
+    eventsLoading: false,
+    holdingsPage: 1,
+    exitedPage: 1
+  };
+  app.state.etf = {
+    fund: 'ARKK',
+    loading: false,
+    error: '',
+    page: 1,
+    data: {
+      fund: 'ARKK',
+      name: 'ARK Innovation ETF',
+      asOf: '03/27/2026',
+      holdings: Array.from({ length: 14 }, (_, index) => ({
+        company: `ETFCO ${index + 1}`,
+        ticker: `T${index + 1}`,
+        cusip: `E${String(index + 1).padStart(8, '0')}`,
+        shares: 10,
+        value: 100,
+        weightPct: 1
+      })),
+      summary: { totalValue: 1400, holdingsCount: 14, top10Pct: 100 }
+    }
+  };
+
+  app.render();
+  assert.match(app.root.innerHTML, /HOLDING 1</);
+  assert.match(app.root.innerHTML, /HOLDING 10</);
+  assert.doesNotMatch(app.root.innerHTML, /HOLDING 11</);
+  assert.match(app.root.innerHTML, /Page 1 of 3 · 23 rows/);
+  assert.match(app.root.innerHTML, /EXITED 10</);
+  assert.doesNotMatch(app.root.innerHTML, /EXITED 11</);
+  assert.match(app.root.innerHTML, /Page 1 of 2 · 12 rows/);
+  assert.match(app.root.innerHTML, /data-page-kind="holdings" data-page-to="0" disabled/);
+  assert.match(app.root.innerHTML, /<select class="pager-select" data-page-select="holdings" aria-label="Select page">/);
+  assert.match(app.root.innerHTML, /<option value="1" selected>Page 1<\/option><option value="2">Page 2<\/option><option value="3">Page 3<\/option>/);
+
+  app.state.institutions.holdingsPage = 2;
+  app.render();
+  assert.match(app.root.innerHTML, /HOLDING 11</);
+  assert.doesNotMatch(app.root.innerHTML, /HOLDING 10</);
+  assert.match(app.root.innerHTML, /Page 2 of 3 · 23 rows/);
+  assert.match(app.root.innerHTML, /<option value="2" selected>Page 2<\/option>/);
+
+  app.state.institutions.holdingsPage = 3;
+  app.render();
+  assert.match(app.root.innerHTML, /HOLDING 23</);
+  assert.match(app.root.innerHTML, /data-page-kind="holdings" data-page-to="4" disabled/);
+
+  app.state.institutions.subTab = 'etf';
+  app.render();
+  assert.match(app.root.innerHTML, /ETFCO 1</);
+  assert.match(app.root.innerHTML, /ETFCO 10</);
+  assert.doesNotMatch(app.root.innerHTML, /ETFCO 11</);
+  assert.match(app.root.innerHTML, /Page 1 of 2 · 14 rows/);
+
+  app.state.etf.page = 2;
+  app.state.language = 'zh';
+  app.render();
+  assert.match(app.root.innerHTML, /ETFCO 11</);
+  assert.doesNotMatch(app.root.innerHTML, /ETFCO 10</);
+  assert.match(app.root.innerHTML, /第 2 \/ 2 页 · 共 14 条/);
+  assert.match(app.root.innerHTML, /上一页/);
+  assert.match(app.root.innerHTML, /下一页/);
+  assert.match(app.root.innerHTML, /<option value="2" selected>第 2 页<\/option>/);
+});
+
+test('institution events support type filters, pagination and parse-all controls', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  app.state.activeTab = 'institutions';
+  const events = Array.from({ length: 13 }, (_, index) => ({
+    form: index % 2 === 0 ? '4' : 'SC 13G',
+    filingDate: `2026-02-${String(20 - index).padStart(2, '0')}`,
+    accessionNumber: `0001350694-26-${String(index).padStart(6, '0')}`,
+    description: index % 2 === 0 ? 'FORM 4' : 'SC 13G',
+    url: 'https://www.sec.gov/Archives/edgar/data/1350694/index.htm'
+  }));
+  app.state.institutions = {
+    subTab: 'holdings',
+    query: '',
+    searched: false,
+    searching: false,
+    results: [],
+    watchlist: [],
+    selectedCik: '0001350694',
+    selectedName: 'BRIDGEWATER ASSOCIATES LP',
+    filings: [],
+    accession: '',
+    loading: false,
+    error: '',
+    holdings: [],
+    exited: [],
+    summary: null,
+    priorReportDate: '',
+    events,
+    eventsLoading: false,
+    holdingsPage: 1,
+    exitedPage: 1,
+    eventsPage: 1,
+    eventFilter: 'all'
+  };
+
+  app.render();
+  assert.match(app.root.innerHTML, /All 13/);
+  assert.match(app.root.innerHTML, /Form 4 7/);
+  assert.match(app.root.innerHTML, /13D\/13G 6/);
+  assert.match(app.root.innerHTML, /Page 1 of 2 · 13 rows/);
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000000"/);
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000009"/);
+  assert.doesNotMatch(app.root.innerHTML, /data-event-detail="0001350694-26-000010"/);
+  assert.doesNotMatch(app.root.innerHTML, /<span>FORM 4<\/span>|<span>SC 13G<\/span>/);
+
+  app.state.institutions.eventsPage = 2;
+  app.render();
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000010"/);
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000012"/);
+  assert.match(app.root.innerHTML, /Page 2 of 2 · 13 rows/);
+
+  app.state.institutions.eventFilter = 'form4';
+  app.state.institutions.eventsPage = 1;
+  app.render();
+  assert.match(app.root.innerHTML, /Form 4 7/);
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000000"/);
+  assert.doesNotMatch(app.root.innerHTML, /data-event-detail="0001350694-26-000001"/);
+  assert.doesNotMatch(app.root.innerHTML, /Page 1 of/);
+
+  app.state.institutions.eventFilter = 'schedule13';
+  app.render();
+  assert.match(app.root.innerHTML, /data-event-detail="0001350694-26-000001"/);
+  assert.doesNotMatch(app.root.innerHTML, /data-event-detail="0001350694-26-000000"/);
+  assert.doesNotMatch(app.root.innerHTML, /Page 1 of/);
+});
+
+test('institution events show parsing, retry and progress states', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  app.state.activeTab = 'institutions';
+  const baseEvent = (index, overrides) => ({
+    form: '4',
+    filingDate: `2026-02-1${index}`,
+    accessionNumber: `0001350694-26-00000${index}`,
+    description: 'FORM 4',
+    url: 'https://www.sec.gov/Archives/edgar/data/1350694/index.htm',
+    ...overrides
+  });
+  app.state.institutions = {
+    subTab: 'holdings',
+    query: '',
+    searched: false,
+    searching: false,
+    results: [],
+    watchlist: [],
+    selectedCik: '0001350694',
+    selectedName: 'BRIDGEWATER ASSOCIATES LP',
+    filings: [],
+    accession: '',
+    loading: false,
+    error: '',
+    holdings: [],
+    exited: [],
+    summary: null,
+    priorReportDate: '',
+    events: [
+      baseEvent(1, { detailLoading: true, detail: null, detailError: '' }),
+      baseEvent(2, { detailLoading: false, detail: null, detailError: 'Could not parse details from this filing.', form: 'SC 13G', description: 'SC 13G' }),
+      baseEvent(3, { detailLoading: false, detail: { issuer: 'APPLE INC', ticker: 'AAPL', owner: '', direction: 'acquired', shares: 100, sharesAcquired: 100, sharesDisposed: 0, transactions: [] }, detailError: '' })
+    ],
+    eventsLoading: false,
+    holdingsPage: 1,
+    exitedPage: 1,
+    eventsPage: 1,
+    eventFilter: 'all',
+    parsingAll: true
+  };
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.match(app.root.innerHTML, /Parsing filing details…/);
+  assert.match(app.root.innerHTML, /role="progressbar"/);
+  assert.match(app.root.innerHTML, /aria-valuenow="1"/);
+  assert.match(app.root.innerHTML, /width:33%/);
+  assert.match(app.root.innerHTML, /Parsing… 1\/3/);
+  assert.match(app.root.innerHTML, /data-parse-all-events disabled/);
+  assert.match(app.root.innerHTML, /event-detail-error" role="alert">Could not parse details from this filing\./);
+  assert.match(app.root.innerHTML, />Retry</);
+  assert.match(app.root.innerHTML, /event-item tone-positive/);
+  assert.match(app.root.innerHTML, /Parsed 1\/3/);
+
+  app.state.institutions.parsingAll = false;
+  app.state.institutions.events[0].detailLoading = false;
+  app.render();
+  assert.doesNotMatch(app.root.innerHTML, /role="progressbar"/);
+  assert.match(app.root.innerHTML, /Parse all \(2\)/);
+  assert.doesNotMatch(app.root.innerHTML, /data-parse-all-events disabled/);
+
+  app.state.language = 'zh';
+  app.state.institutions.parsingAll = true;
+  app.state.institutions.events[0].detailLoading = true;
+  app.render();
+  assert.match(app.root.innerHTML, /正在解析披露明细…/);
+  assert.match(app.root.innerHTML, /重新解析/);
+  assert.match(app.root.innerHTML, /解析进度/);
+  assert.match(app.root.innerHTML, /已解析 1\/3/);
+});
+
+test('ETF daily holdings list SPDR funds and omit market value when the issuer does not publish it', () => {
+  const app = appHarness('en');
+  app.parseText(completeReport, 'test.csv');
+  app.state.activeTab = 'institutions';
+  app.state.institutions.subTab = 'etf';
+  app.state.etf = {
+    fund: 'SPY',
+    loading: false,
+    error: '',
+    page: 1,
+    data: {
+      fund: 'SPY',
+      name: 'SPDR S&P 500 ETF Trust',
+      asOf: '17-Dec-2026',
+      holdings: [
+        { company: 'APPLE INC', ticker: 'AAPL', cusip: '037833100', shares: 175090236, value: 0, weightPct: 7.710583 },
+        { company: 'NVIDIA CORP', ticker: 'NVDA', cusip: '67066G104', shares: 290364801, value: 0, weightPct: 5.35901 }
+      ],
+      summary: { totalValue: 0, holdingsCount: 2, top10Pct: 13.07 }
+    }
+  };
+  app.render();
+  assertEnglish(app.root.innerHTML);
+  assert.match(app.root.innerHTML, /SPDR \(State Street\)/);
+  assert.match(app.root.innerHTML, /<option value="SPY" selected>SPY · SPDR S&amp;P 500 ETF Trust<\/option>/);
+  assert.match(app.root.innerHTML, /<option value="DIA">DIA · SPDR Dow Jones Industrial Average ETF Trust<\/option>/);
+  assert.match(app.root.innerHTML, /Not disclosed by issuer/);
+  assert.match(app.root.innerHTML, /APPLE INC/);
+  assert.match(app.root.innerHTML, /7\.71%/);
+  assert.doesNotMatch(app.root.innerHTML, /<th[^>]*>Market value</);
+  assert.doesNotMatch(app.root.innerHTML, /US\$0\.00/);
+
+  app.state.language = 'zh';
+  app.render();
+  assert.match(app.root.innerHTML, /SPY · SPDR S&amp;P 500 ETF Trust · SPDR标普500ETF/);
+  assert.match(app.root.innerHTML, /DIA · SPDR Dow Jones Industrial Average ETF Trust · SPDR道琼斯工业平均ETF/);
+  assert.match(app.root.innerHTML, /发行商未披露/);
+  assert.match(app.root.innerHTML, /苹果/);
 });
 
 test('all five dashboards, upload and share controls are fully English', () => {

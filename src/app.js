@@ -5,6 +5,8 @@ import { createIdleTimer } from "./autoLock.js?v=1.0.2";
 import { createVaultService } from "./vault.js?v=1.0.2";
 import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, stripToolCallMarkup, testChatConnection } from "./ai.js?v=1.0.2";
 import { createIndexedDbStore } from "./vaultStore.js?v=1.0.2";
+import { computeHoldingsChanges, normalizeCik } from "./institutions.js?v=1.0.2";
+import { etfAliasZh, institutionAliasZh, resolveInstitutionQuery, securityAliasZh } from "./aliases.js?v=1.0.2";
 
 const app = document.querySelector("#app");
 
@@ -13,6 +15,7 @@ const tabs = [
   { id: "positions", labelKey: "tabPositions", titleKey: "positionsTitle", icon: "wallet" },
   { id: "performance", labelKey: "tabPerformance", titleKey: "performanceTitle", icon: "chart" },
   { id: "daily", labelKey: "tabDaily", titleKey: "dailyTitle", icon: "calendar" },
+  { id: "institutions", labelKey: "tabInstitutions", titleKey: "institutionsTitle", icon: "institution" },
   { id: "ai", labelKey: "tabAi", titleKey: "aiTitle", icon: "chat" },
   { id: "data", labelKey: "tabData", titleKey: "dataTitle", icon: "database" }
 ];
@@ -29,12 +32,14 @@ const copy = {
     tabPositions: "持仓",
     tabPerformance: "收益",
     tabDaily: "每日",
+    tabInstitutions: "机构追踪",
     tabAi: "AI 分析",
     tabData: "数据",
     overviewTitle: "账户总览",
     positionsTitle: "持仓明细",
     performanceTitle: "绩效概览",
     dailyTitle: "每日统计",
+    institutionsTitle: "机构持仓追踪",
     aiTitle: "AI 助手",
     dataTitle: "数据质量",
     switchTheme: "切换主题",
@@ -107,12 +112,14 @@ const copy = {
     tabPositions: "Positions",
     tabPerformance: "Performance",
     tabDaily: "Daily",
+    tabInstitutions: "13F Tracker",
     tabAi: "AI Analysis",
     tabData: "Data",
     overviewTitle: "Account Overview",
     positionsTitle: "Positions",
     performanceTitle: "Performance",
     dailyTitle: "Daily Stats",
+    institutionsTitle: "Institutional Holdings (13F)",
     aiTitle: "AI Assistant",
     dataTitle: "Data Quality",
     switchTheme: "Toggle theme",
@@ -204,7 +211,8 @@ const icons = {
   arrowUp: '<path d="M12 19V5" /><path d="m6 11 6-6 6 6" />',
   arrowDown: '<path d="M12 5v14" /><path d="m6 13 6 6 6-6" />',
   shield: '<path d="M12 3 5 6v5c0 4.5 2.9 8.5 7 10 4.1-1.5 7-5.5 7-10V6l-7-3Z" />',
-  settings: '<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" /><path d="M19.4 15a1.8 1.8 0 0 0 .4 2l.1.1-2 3.4-.2-.1a1.8 1.8 0 0 0-2 .4 1.8 1.8 0 0 0-.6 1.2H9a1.8 1.8 0 0 0-.6-1.2 1.8 1.8 0 0 0-2-.4l-.2.1-2-3.4.1-.1a1.8 1.8 0 0 0 .4-2 1.8 1.8 0 0 0-1.1-1V10a1.8 1.8 0 0 0 1.1-1 1.8 1.8 0 0 0-.4-2l-.1-.1 2-3.4.2.1a1.8 1.8 0 0 0 2-.4A1.8 1.8 0 0 0 9 2h6a1.8 1.8 0 0 0 .6 1.2 1.8 1.8 0 0 0 2 .4l.2-.1 2 3.4-.1.1a1.8 1.8 0 0 0-.4 2 1.8 1.8 0 0 0 1.1 1v4a1.8 1.8 0 0 0-1 1Z" />'
+  settings: '<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" /><path d="M19.4 15a1.8 1.8 0 0 0 .4 2l.1.1-2 3.4-.2-.1a1.8 1.8 0 0 0-2 .4 1.8 1.8 0 0 0-.6 1.2H9a1.8 1.8 0 0 0-.6-1.2 1.8 1.8 0 0 0-2-.4l-.2.1-2-3.4.1-.1a1.8 1.8 0 0 0 .4-2 1.8 1.8 0 0 0-1.1-1V10a1.8 1.8 0 0 0 1.1-1 1.8 1.8 0 0 0-.4-2l-.1-.1 2-3.4.2.1a1.8 1.8 0 0 0 2-.4A1.8 1.8 0 0 0 9 2h6a1.8 1.8 0 0 0 .6 1.2 1.8 1.8 0 0 0 2 .4l.2-.1 2 3.4-.1.1a1.8 1.8 0 0 0-.4 2 1.8 1.8 0 0 0 1.1 1v4a1.8 1.8 0 0 0-1 1Z" />',
+  institution: '<path d="m12 4 8 5H4l8-5Z" /><path d="M5 10v8" /><path d="M9 10v8" /><path d="M15 10v8" /><path d="M19 10v8" /><path d="M3 20h18" />'
 };
 
 const SHARE_IMAGE_SIZES = {
@@ -228,6 +236,28 @@ let aiController = null;
 
 const AI_CONFIG_KEY = "ibkr-ai-config";
 const AI_TOOLS_KEY = "ibkr-ai-tools";
+const INSTITUTION_WATCHLIST_KEY = "ibkr-13f-watchlist";
+const DEFAULT_INSTITUTION_WATCHLIST = [
+  { cik: "0001067983", name: "Berkshire Hathaway" },
+  { cik: "0001350694", name: "Bridgewater Associates" },
+  { cik: "0001037389", name: "Renaissance Technologies" },
+  { cik: "0001423053", name: "Citadel Advisors" },
+  { cik: "0001649339", name: "Scion Asset Management" }
+];
+
+function loadInstitutionWatchlist() {
+  try {
+    const stored = localStorage.getItem(INSTITUTION_WATCHLIST_KEY);
+    if (stored === null) return DEFAULT_INSTITUTION_WATCHLIST.map((item) => ({ ...item }));
+    const parsed = JSON.parse(stored || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && /^\d{1,10}$/.test(String(item.cik || "")) && item.name)
+      .map((item) => ({ cik: normalizeCik(item.cik), name: String(item.name) }));
+  } catch {
+    return DEFAULT_INSTITUTION_WATCHLIST.map((item) => ({ ...item }));
+  }
+}
 const AI_SUGGESTIONS = [
   "总结本月盈亏的主要来源",
   "哪些持仓贡献了最大风险？",
@@ -274,8 +304,51 @@ const state = {
     busy: false,
     error: "",
     toolsEnabled: localStorage.getItem(AI_TOOLS_KEY) !== "0"
+  },
+  institutions: {
+    subTab: "holdings",
+    query: "",
+    searched: false,
+    searching: false,
+    results: [],
+    watchlist: loadInstitutionWatchlist(),
+    selectedCik: "",
+    selectedName: "",
+    filings: [],
+    accession: "",
+    loading: false,
+    error: "",
+    holdings: [],
+    exited: [],
+    summary: null,
+    priorReportDate: "",
+    events: [],
+    eventsLoading: false,
+    holdingsPage: 1,
+    exitedPage: 1,
+    eventsPage: 1,
+    eventFilter: "all",
+    parsingAll: false
+  },
+  etf: {
+    fund: "ARKK",
+    loading: false,
+    error: "",
+    data: null,
+    page: 1
   }
 };
+
+const ETF_FUND_OPTIONS = [
+  { code: "SPY", name: "SPDR S&P 500 ETF Trust", provider: "SPDR (State Street)" },
+  { code: "DIA", name: "SPDR Dow Jones Industrial Average ETF Trust", provider: "SPDR (State Street)" },
+  { code: "ARKK", name: "ARK Innovation ETF", provider: "ARK Invest" },
+  { code: "ARKQ", name: "ARK Autonomous Technology & Robotics ETF", provider: "ARK Invest" },
+  { code: "ARKW", name: "ARK Next Generation Internet ETF", provider: "ARK Invest" },
+  { code: "ARKG", name: "ARK Genomic Revolution ETF", provider: "ARK Invest" },
+  { code: "ARKF", name: "ARK Fintech Innovation ETF", provider: "ARK Invest" },
+  { code: "ARKX", name: "ARK Space Exploration & Innovation ETF", provider: "ARK Invest" }
+];
 
 applyTheme();
 applyLanguage();
@@ -1095,6 +1168,7 @@ function downloadBlob(blob, filename) {
 
 function renderDashboard() {
   const isUtility = utilityTabs.some((tab) => tab.id === state.activeTab);
+  const isInstitutions = state.activeTab === "institutions";
   const active = [...tabs, ...utilityTabs].find((tab) => tab.id === state.activeTab) || tabs[0];
   app.innerHTML = `
     <div class="dashboard-shell">
@@ -1104,7 +1178,7 @@ function renderDashboard() {
         <header class="app-bar">
           <div class="app-bar-title">${t(active.titleKey)}</div>
           <div class="app-bar-actions">
-            ${isUtility ? "" : `<label class="search-wrap">
+            ${isUtility || isInstitutions ? "" : `<label class="search-wrap">
               ${icon("search")}
               <input class="search-input" id="globalSearch" type="search" value="${escapeAttribute(state.search)}" placeholder="${t("searchPlaceholder")}" />
             </label>`}
@@ -1114,7 +1188,7 @@ function renderDashboard() {
         </header>
         <section class="dashboard-content">
           ${state.error ? `<div class="error-banner" role="alert">${escapeHtml(displayError(state.error))}</div>` : ""}
-          ${isUtility ? "" : renderStatementManager()}
+          ${isUtility || isInstitutions ? "" : renderStatementManager()}
           ${renderActiveTab()}
         </section>
         ${state.shareOpen ? renderShareDialog() : ""}
@@ -1271,9 +1345,800 @@ function renderActiveTab() {
   if (state.activeTab === "ai") return renderAiPage(state.data);
   if (state.activeTab === "positions") return renderPositions(state.data);
   if (state.activeTab === "daily") return renderDailyStats(state.data);
+  if (state.activeTab === "institutions") return renderInstitutionsPage();
   if (state.activeTab === "data") return renderDataQuality(state.data);
   if (state.activeTab === "overview") return renderOverview(state.data);
   return renderPerformance(state.data);
+}
+
+function saveInstitutionWatchlist() {
+  try {
+    localStorage.setItem(INSTITUTION_WATCHLIST_KEY, JSON.stringify(state.institutions.watchlist));
+  } catch {
+    // Storage may be unavailable in private browsing; the in-memory list still works.
+  }
+}
+
+function holdingChangeLabel(status) {
+  const labels = {
+    new: "新建",
+    increased: "加仓",
+    decreased: "减仓",
+    unchanged: "不变",
+    exited: "清仓"
+  };
+  return labels[status] ? tr(labels[status]) : "";
+}
+
+function renderHoldingChange(row) {
+  if (row.changeStatus === "unknown" || row.changeShares == null) return "—";
+  const change = Number(row.changeShares) || 0;
+  const tone = change > 0 ? "positive" : change < 0 ? "negative" : "";
+  const sign = change > 0 ? "+" : "";
+  return `<span class="${tone}">${escapeHtml(sign + formatNumber(change))}</span> <span class="pill ${tone}">${escapeHtml(holdingChangeLabel(row.changeStatus))}</span>`;
+}
+
+function renderAliasName(name, alias) {
+  const label = escapeHtml(name || "");
+  if (state.language !== "zh" || !alias) return label;
+  return `${label} <span class="alias-name">${escapeHtml(alias)}</span>`;
+}
+
+function renderInstitutionIdentity(name, cik, alias) {
+  const aliasPart = state.language === "zh" && alias ? `${escapeHtml(alias)} · ` : "";
+  return `<strong>${escapeHtml(name)}</strong><span>${aliasPart}CIK ${escapeHtml(cik)}</span>`;
+}
+
+const INSTITUTION_PAGE_SIZE = 10;
+
+function paginateRows(rows, page, pageSize = INSTITUTION_PAGE_SIZE) {
+  const list = Array.isArray(rows) ? rows : [];
+  const total = list.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const current = Math.min(Math.max(1, Number(page) || 1), totalPages);
+  const start = (current - 1) * pageSize;
+  return {
+    rows: list.slice(start, start + pageSize),
+    page: current,
+    totalPages,
+    total
+  };
+}
+
+function renderTablePager(kind, paged) {
+  if (paged.totalPages <= 1) return "";
+  const summary = state.language === "en"
+    ? `Page ${paged.page} of ${paged.totalPages} · ${formatNumber(paged.total)} rows`
+    : `第 ${paged.page} / ${paged.totalPages} 页 · 共 ${formatNumber(paged.total)} 条`;
+  const pageLabel = state.language === "en" ? (page) => `Page ${page}` : (page) => `第 ${page} 页`;
+  const options = Array.from({ length: paged.totalPages }, (_, index) => {
+    const page = index + 1;
+    return `<option value="${page}"${page === paged.page ? " selected" : ""}>${escapeHtml(pageLabel(page))}</option>`;
+  }).join("");
+  return `
+    <div class="table-pager">
+      <span class="statement-hint">${escapeHtml(summary)}</span>
+      <div class="pager-actions">
+        <button class="secondary-button" type="button" data-page-kind="${escapeAttribute(kind)}" data-page-to="${paged.page - 1}"${paged.page <= 1 ? " disabled" : ""}>${tr("上一页")}</button>
+        <select class="pager-select" data-page-select="${escapeAttribute(kind)}" aria-label="${escapeAttribute(tr("选择页码"))}">${options}</select>
+        <button class="secondary-button" type="button" data-page-kind="${escapeAttribute(kind)}" data-page-to="${paged.page + 1}"${paged.page >= paged.totalPages ? " disabled" : ""}>${tr("下一页")}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderInstitutionHoldingsTable(rows) {
+  const tableRows = rows.map((row) => [
+    `<strong>${renderAliasName(row.issuer || "-", securityAliasZh({ cusip: row.cusip, name: row.issuer }))}</strong>`,
+    escapeHtml(row.titleOfClass || "-"),
+    escapeHtml(row.cusip || "-"),
+    escapeHtml(formatNumber(row.shares || 0)),
+    escapeHtml(formatMoney(row.value || 0, "USD")),
+    `${formatNumber(row.weightPct || 0, 2)}%`,
+    renderHoldingChange(row)
+  ]);
+  return renderSimpleTable(
+    [tr("发行人"), tr("类别"), "CUSIP", tr("股数"), tr("市值"), tr("占比"), tr("环比股数")],
+    tableRows,
+    [false, false, false, true, true, true, true],
+    true
+  );
+}
+
+function renderInstitutionHoldings(inst) {
+  if (!inst.selectedCik) return "";
+  const currentFiling = inst.filings.find((item) => item.accessionNumber === inst.accession);
+  const summary = inst.summary;
+  const holdingsPaged = paginateRows(inst.holdings, inst.holdingsPage);
+  const exitedPaged = paginateRows(inst.exited, inst.exitedPage);
+  return `
+    <section class="table-card span-12">
+      <div class="table-header">
+        <h2>${renderAliasName(inst.selectedName || inst.selectedCik, institutionAliasZh(inst.selectedCik, inst.selectedName))}</h2>
+        <span class="pill">${escapeHtml(currentFiling?.reportDate || inst.accession || "13F")}</span>
+      </div>
+      ${inst.loading ? renderEmpty(tr("正在加载…")) : `
+        ${inst.filings.length ? `
+          <div class="institution-card-body">
+            <div class="institution-period-row">
+              <label class="ai-field institution-period-field">
+                <span>${tr("披露季度")}</span>
+                <select id="institutionFilingSelect">
+                  ${inst.filings.map((filing) => `<option value="${escapeAttribute(filing.accessionNumber)}"${filing.accessionNumber === inst.accession ? " selected" : ""}>${escapeHtml(`${filing.reportDate || tr("未知")} · ${tr("申报日期")} ${filing.filingDate || "—"}`)}</option>`).join("")}
+                </select>
+              </label>
+              <span class="statement-hint">${inst.priorReportDate ? `${tr("环比对比上一披露期：")}${escapeHtml(inst.priorReportDate)}` : tr("暂无历史季度可对比。")}</span>
+            </div>
+            ${summary ? `
+              <div class="grid-12 institution-summary">
+                ${renderKpi(tr("总市值"), formatCompactMoney(summary.totalValue || 0, "USD"), "13F value / USD", "span-3")}
+                ${renderKpi(tr("持仓数量"), formatNumber(summary.holdingsCount || 0), "13F info table rows", "span-3")}
+                ${renderKpi(tr("前十大集中度"), formatPercent(summary.top10Pct || 0), "Top 10 / total", "span-3")}
+                ${renderKpi(tr("报告期"), currentFiling?.reportDate || "—", `${tr("申报日期")} ${currentFiling?.filingDate || "—"}`, "span-3")}
+              </div>
+            ` : ""}
+          </div>
+          ${inst.holdings.length ? `${renderInstitutionHoldingsTable(holdingsPaged.rows)}${renderTablePager("holdings", holdingsPaged)}` : `<div class="institution-card-body">${renderEmpty(tr("无持仓数据。"))}</div>`}
+          ${inst.exited.length ? `
+            <div class="table-header"><h3>${tr("清仓标的")}</h3><span class="pill">${formatNumber(inst.exited.length)}</span></div>
+            ${renderInstitutionHoldingsTable(exitedPaged.rows)}
+            ${renderTablePager("exited", exitedPaged)}
+          ` : ""}
+        ` : renderEmpty(tr("暂无 13F 披露记录。"))}
+      `}
+    </section>
+  `;
+}
+
+function eventDirectionLabel(direction) {
+  const labels = {
+    acquired: "买入",
+    disposed: "卖出",
+    mixed: "买卖混合",
+    stake: "持股披露",
+    unknown: "未知"
+  };
+  return tr(labels[direction] || "未知");
+}
+
+function buildEventDetail(event) {
+  const detail = event?.detail;
+  if (!detail) return null;
+  const issuer = detail.issuer || "";
+  const ticker = detail.ticker || "";
+  const alias = state.language === "zh" ? securityAliasZh({ ticker, name: issuer }) : "";
+  const tone = detail.direction === "acquired"
+    ? "positive"
+    : detail.direction === "disposed"
+      ? "negative"
+      : detail.direction === "mixed" ? "warning" : "";
+  const fields = [];
+  if (detail.direction === "mixed") {
+    fields.push({ label: tr("买入股数"), value: formatNumber(detail.sharesAcquired || 0) });
+    fields.push({ label: tr("卖出股数"), value: formatNumber(detail.sharesDisposed || 0) });
+  } else if (detail.direction === "stake") {
+    if ((detail.shares || 0) > 0) fields.push({ label: tr("持股数"), value: formatNumber(detail.shares) });
+    if ((detail.percent || 0) > 0) fields.push({ label: tr("持股占比"), value: `${formatNumber(detail.percent, 2)}%` });
+  } else if ((detail.shares || 0) > 0) {
+    fields.push({ label: tr("股数"), value: formatNumber(detail.shares) });
+  }
+  if (detail.owner) fields.push({ label: tr("申报人"), value: detail.owner });
+  if (detail.classOfSecurities) fields.push({ label: tr("类别"), value: detail.classOfSecurities });
+  if (detail.eventDate) fields.push({ label: tr("事件日期"), value: detail.eventDate });
+  const transactions = (detail.transactions || []).map((tx) => ({
+    date: tx.date || detail.eventDate || "",
+    code: tx.code || "",
+    directionLabel: eventDirectionLabel(tx.direction),
+    tone: tx.direction === "acquired" ? "positive" : tx.direction === "disposed" ? "negative" : "",
+    shares: formatNumber(tx.shares || 0),
+    price: (tx.price || 0) > 0 ? formatNumber(tx.price, 2) : "—"
+  }));
+  return {
+    issuer: issuer || ticker || "—",
+    ticker,
+    alias,
+    directionLabel: eventDirectionLabel(detail.direction),
+    tone,
+    fields,
+    transactions
+  };
+}
+
+function renderEventDetail(event) {
+  const info = buildEventDetail(event);
+  if (!info) return "";
+  return `
+    <div class="event-detail">
+      <div class="event-detail-head">
+        <div class="event-detail-identity">
+          <strong class="event-issuer">${escapeHtml(info.issuer)}</strong>
+          ${info.ticker ? `<div class="event-ticker">${escapeHtml(info.ticker)}</div>` : ""}
+          ${info.alias ? `<div class="event-alias">${escapeHtml(info.alias)}</div>` : ""}
+        </div>
+        ${info.fields.length ? `<div class="event-detail-fields">${info.fields.map((field) => `
+          <div class="event-field"><em>${escapeHtml(field.label)}</em><strong>${escapeHtml(field.value)}</strong></div>
+        `).join("")}</div>` : ""}
+        <div class="pill event-direction${info.tone ? ` ${info.tone}` : ""}">${escapeHtml(info.directionLabel)}</div>
+      </div>
+      ${info.transactions.length ? `
+        <div class="event-transactions">
+          <div class="event-transactions-title">${tr("交易明细")}</div>
+          <div class="event-transactions-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>${tr("日期")}</th>
+                  <th>${tr("交易代码")}</th>
+                  <th>${tr("方向")}</th>
+                  <th class="numeric">${tr("股数")}</th>
+                  <th class="numeric">${tr("价格")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${info.transactions.map((tx) => `
+                  <tr>
+                    <td>${escapeHtml(tx.date || "—")}</td>
+                    <td class="event-tx-code">${escapeHtml(tx.code || "—")}</td>
+                    <td><span class="event-tx-direction${tx.tone ? ` ${tx.tone}` : ""}">${escapeHtml(tx.directionLabel)}</span></td>
+                    <td class="numeric">${escapeHtml(tx.shares)}</td>
+                    <td class="numeric">${escapeHtml(tx.price)}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
+function isForm4Event(event) {
+  return /^4(\/A)?$/i.test(String(event.form || "").trim());
+}
+
+function isSchedule13Event(event) {
+  const form = String(event.form || "").toUpperCase();
+  return form.includes("13D") || form.includes("13G");
+}
+
+function getFilteredInstitutionEvents(inst) {
+  if (inst.eventFilter === "form4") return inst.events.filter(isForm4Event);
+  if (inst.eventFilter === "schedule13") return inst.events.filter(isSchedule13Event);
+  return inst.events;
+}
+
+function renderInstitutionEvents(inst) {
+  if (!inst.selectedCik) return "";
+  const filter = inst.eventFilter === "form4" || inst.eventFilter === "schedule13" ? inst.eventFilter : "all";
+  const counts = {
+    all: inst.events.length,
+    form4: inst.events.filter(isForm4Event).length,
+    schedule13: inst.events.filter(isSchedule13Event).length
+  };
+  const filtered = getFilteredInstitutionEvents(inst);
+  const paged = paginateRows(filtered, inst.eventsPage);
+  const totalCount = filtered.length;
+  const parsedCount = filtered.filter((event) => event.detail).length;
+  const pendingCount = totalCount - parsedCount;
+  const anyLoading = filtered.some((event) => event.detailLoading);
+  const parsingAll = Boolean(inst.parsingAll);
+  const progressPct = totalCount ? Math.round((parsedCount / totalCount) * 100) : 0;
+  const filterButton = (value, label) => `<button class="segment${filter === value ? " is-active" : ""}" type="button" aria-pressed="${filter === value}" data-event-filter="${value}">${escapeHtml(label)}</button>`;
+  const parseAllLabel = parsingAll
+    ? `${tr("解析中…")} ${parsedCount}/${totalCount}`
+    : `${tr("解析全部")} (${pendingCount})`;
+  return `
+    <section class="table-card span-12">
+      <div class="table-header">
+        <h2>${tr("近期披露事件")}</h2>
+        <span class="pill">${tr("13D/13G 与 Form 4（较 13F 更及时）")}</span>
+      </div>
+      <div class="institution-card-body">
+        ${inst.eventsLoading
+          ? renderEmpty(tr("正在加载…"))
+          : inst.events.length
+            ? `
+              <div class="event-toolbar">
+                <div class="segmented" role="group" aria-label="${escapeAttribute(tr("筛选披露事件"))}">
+                  ${filterButton("all", `${tr("全部")} ${counts.all}`)}
+                  ${filterButton("form4", `Form 4 ${counts.form4}`)}
+                  ${filterButton("schedule13", `13D/13G ${counts.schedule13}`)}
+                </div>
+                <div class="event-toolbar-actions">
+                  ${parsedCount ? `<span class="statement-hint event-parsed-count">${tr("已解析")} ${parsedCount}/${totalCount}</span>` : ""}
+                  ${pendingCount ? `<button class="secondary-button" type="button" data-parse-all-events${anyLoading ? " disabled" : ""}>${parseAllLabel}</button>` : ""}
+                </div>
+              </div>
+              ${parsingAll ? `<div class="event-progress" role="progressbar" aria-label="${escapeAttribute(tr("解析进度"))}" aria-valuemin="0" aria-valuemax="${totalCount}" aria-valuenow="${parsedCount}"><span style="width:${progressPct}%"></span></div>` : ""}
+              ${paged.rows.length ? `<ul class="statement-list event-list" aria-label="${escapeAttribute(tr("披露事件列表"))}">${paged.rows.map((event) => {
+                const description = String(event.description || "").trim();
+                const normalizedDescription = description.toUpperCase().replace(/^FORM\s+/, "");
+                const normalizedForm = String(event.form || "").trim().toUpperCase().replace(/^FORM\s+/, "");
+                const showDescription = description && normalizedDescription !== normalizedForm;
+                const info = event.detail ? buildEventDetail(event) : null;
+                const toneClass = info?.tone ? ` tone-${info.tone}` : "";
+                const parseLabel = event.detailLoading
+                  ? tr("解析中…")
+                  : event.detailError ? tr("重新解析") : tr("解析明细");
+                return `
+                  <li class="event-item${toneClass}">
+                    <div class="event-item-head">
+                      <div class="event-item-meta">
+                        <strong><span class="pill event-form">${escapeHtml(event.form)}</span>${escapeHtml(event.filingDate || "—")}</strong>
+                        ${showDescription ? `<span class="event-description">${escapeHtml(description)}</span>` : ""}
+                      </div>
+                      <div class="institution-actions">
+                        ${event.detail ? "" : `<button class="secondary-button" type="button" data-event-detail="${escapeAttribute(event.accessionNumber)}"${event.detailLoading ? " disabled" : ""}>${parseLabel}</button>`}
+                        <a class="secondary-button" href="${escapeAttribute(event.url)}" target="_blank" rel="noopener noreferrer">${tr("查看原文")}</a>
+                      </div>
+                    </div>
+                    ${event.detail ? renderEventDetail(event) : ""}
+                    ${!event.detail && event.detailLoading ? `<div class="event-detail-loading" role="status">${tr("正在解析披露明细…")}</div>` : ""}
+                    ${event.detailError ? `<div class="event-detail-error" role="alert">${escapeHtml(event.detailError)}</div>` : ""}
+                  </li>
+                `;
+              }).join("")}</ul>` : renderEmpty(tr("当前筛选下暂无披露事件。"))}
+              ${renderTablePager("events", paged)}
+            `
+            : renderEmpty(tr("暂无近期披露事件。"))}
+      </div>
+    </section>
+  `;
+}
+
+function renderEtfHoldingsCard() {
+  const etf = state.etf;
+  const data = etf.data;
+  const holdings = data?.holdings || [];
+  const etfPaged = paginateRows(holdings, etf.page);
+  const selectedOption = ETF_FUND_OPTIONS.find((option) => option.code === etf.fund);
+  const showValue = holdings.some((row) => (row.value || 0) > 0);
+  const tableHeaders = [tr("公司"), tr("代码"), "CUSIP", tr("股数"), ...(showValue ? [tr("市值")] : []), tr("权重")];
+  const numericFlags = [false, false, false, true, ...(showValue ? [true] : []), true];
+  return `
+    <section class="table-card span-12">
+      <div class="table-header">
+        <h2>${tr("ETF 每日持仓")}</h2>
+        <span class="pill">${escapeHtml(selectedOption?.provider || "ETF")}</span>
+      </div>
+      <div class="institution-card-body">
+        <p class="statement-hint">${tr("ETF 持仓来自发行商每日披露，更新频率高于 13F。")}</p>
+        <div class="institution-period-row">
+          <div class="institution-period-controls">
+            <label class="ai-field institution-period-field">
+              <span>${tr("选择基金")}</span>
+              <select id="etfFundSelect">
+                ${ETF_FUND_OPTIONS.map((option) => {
+                  const alias = state.language === "zh" ? etfAliasZh(option.code) : "";
+                  return `<option value="${escapeAttribute(option.code)}"${option.code === etf.fund ? " selected" : ""}>${escapeHtml(`${option.code} · ${option.name}${alias ? ` · ${alias}` : ""}`)}</option>`;
+                }).join("")}
+              </select>
+            </label>
+            <button class="primary-button" id="etfLoadButton" type="button"${etf.loading ? " disabled" : ""}>${etf.loading ? tr("加载中…") : tr("加载")}</button>
+          </div>
+          ${data?.asOf ? `<span class="statement-hint">${tr("截至日期")}：${escapeHtml(data.asOf)}</span>` : ""}
+        </div>
+        ${etf.error ? `<div class="error-banner" role="alert">${escapeHtml(etf.error)}</div>` : ""}
+        ${etf.loading ? renderEmpty(tr("正在加载…")) : data ? `
+          <div class="grid-12 institution-summary">
+            ${renderKpi(tr("总市值"), showValue ? formatCompactMoney(data.summary?.totalValue || 0, "USD") : "—", showValue ? "ETF holdings / USD" : tr("发行商未披露"), "span-3")}
+            ${renderKpi(tr("持仓数量"), formatNumber(data.summary?.holdingsCount || 0), "Daily holdings", "span-3")}
+            ${renderKpi(tr("前十大集中度"), formatPercent(data.summary?.top10Pct || 0), "Top 10 / total", "span-3")}
+            ${renderKpi(tr("截至日期"), data.asOf || "—", `${data.name || etf.fund}${state.language === "zh" && etfAliasZh(etf.fund) ? ` · ${etfAliasZh(etf.fund)}` : ""}`, "span-3")}
+          </div>
+        ` : renderEmpty(tr("暂无 ETF 持仓数据。"))}
+      </div>
+      ${!etf.loading && data && holdings.length ? `${renderSimpleTable(
+        tableHeaders,
+        etfPaged.rows.map((row) => [
+          `<strong>${renderAliasName(row.company || "-", securityAliasZh({ cusip: row.cusip, ticker: row.ticker, name: row.company }))}</strong>`,
+          escapeHtml(row.ticker || "-"),
+          escapeHtml(row.cusip || "-"),
+          escapeHtml(formatNumber(row.shares || 0)),
+          ...(showValue ? [escapeHtml(formatMoney(row.value || 0, "USD"))] : []),
+          `${formatNumber(row.weightPct || 0, 2)}%`
+        ]),
+        numericFlags,
+        true
+      )}${renderTablePager("etf", etfPaged)}` : ""}
+    </section>
+  `;
+}
+
+function renderInstitutionsPage() {
+  const inst = state.institutions;
+  const watchlist = inst.watchlist;
+  const selected = inst.selectedCik;
+  const subTab = inst.subTab === "etf" ? "etf" : "holdings";
+  return `
+    <div class="content-stack institutions-page">
+      <div class="page-heading">
+        <div class="page-title">
+          <h1>${tr("机构持仓追踪")}</h1>
+          <p>${tr("跟踪对冲基金和机构投资者的季度 13F 持仓，查看组合集中度与环比变化。数据来自 SEC EDGAR，季度披露、最多滞后约 45 天，仅含多头持仓，不构成投资建议。需要本地运行 npm run serve。")}</p>
+        </div>
+      </div>
+      <div class="institution-tabs">
+        <div class="segmented" role="tablist" aria-label="${escapeAttribute(tr("机构追踪"))}">
+          <button class="segment${subTab === "holdings" ? " is-active" : ""}" type="button" role="tab" aria-selected="${subTab === "holdings"}" data-institution-tab="holdings">${tr("机构持仓")}</button>
+          <button class="segment${subTab === "etf" ? " is-active" : ""}" type="button" role="tab" aria-selected="${subTab === "etf"}" data-institution-tab="etf">${tr("ETF 每日持仓")}</button>
+        </div>
+      </div>
+      ${subTab === "etf" ? `
+        <div class="grid-12">
+          ${renderEtfHoldingsCard()}
+        </div>
+      ` : `
+        <div class="grid-12">
+          <section class="dashboard-card span-5">
+            <div class="card-header"><h2>${tr("关注列表")}</h2><span class="pill">${formatNumber(watchlist.length)}</span></div>
+            ${watchlist.length ? `
+              <ul class="statement-list">
+                ${watchlist.map((item) => `
+                  <li>
+                    <div>${renderInstitutionIdentity(item.name, item.cik, institutionAliasZh(item.cik, item.name))}</div>
+                    <div class="institution-actions">
+                      <button class="secondary-button" type="button" data-view-cik="${escapeAttribute(item.cik)}" data-view-name="${escapeAttribute(item.name)}"${item.cik === selected ? " disabled" : ""}>${tr("查看")}</button>
+                      <button class="secondary-button" type="button" data-remove-cik="${escapeAttribute(item.cik)}">${tr("移除")}</button>
+                    </div>
+                  </li>
+                `).join("")}
+              </ul>
+            ` : renderEmpty(tr("尚未关注的机构。"))}
+          </section>
+          <section class="dashboard-card span-7">
+            <div class="card-header"><h2>${tr("搜索机构")}</h2><span class="pill">SEC EDGAR</span></div>
+            <form class="institution-search-form" id="institutionSearchForm">
+              <input id="institutionSearchInput" type="search" value="${escapeAttribute(inst.query)}" placeholder="${escapeAttribute(tr("输入机构名称、中文别名或 CIK，例如 Bridgewater / 桥水"))}" maxlength="80" />
+              <button class="primary-button" type="submit"${inst.searching ? " disabled" : ""}>${inst.searching ? tr("搜索中…") : tr("搜索")}</button>
+            </form>
+            ${inst.error ? `<div class="error-banner" role="alert">${escapeHtml(inst.error)}</div>` : ""}
+            ${inst.results.length ? `
+              <ul class="statement-list">
+                ${inst.results.map((manager) => {
+                  const watched = watchlist.some((item) => item.cik === manager.cik);
+                  return `
+                    <li>
+                      <div>${renderInstitutionIdentity(manager.name, manager.cik, institutionAliasZh(manager.cik, manager.name))}</div>
+                      <div class="institution-actions">
+                        <button class="secondary-button" type="button" data-add-cik="${escapeAttribute(manager.cik)}" data-add-name="${escapeAttribute(manager.name)}"${watched ? " disabled" : ""}>${watched ? tr("已关注") : tr("关注")}</button>
+                        <button class="secondary-button" type="button" data-view-cik="${escapeAttribute(manager.cik)}" data-view-name="${escapeAttribute(manager.name)}">${tr("查看")}</button>
+                      </div>
+                    </li>
+                  `;
+                }).join("")}
+              </ul>
+            ` : inst.searched && !inst.searching ? renderEmpty(tr("未找到匹配的机构。")) : ""}
+          </section>
+        </div>
+        <div class="grid-12">
+          ${renderInstitutionHoldings(inst)}
+          ${renderInstitutionEvents(inst)}
+        </div>
+      `}
+    </div>
+  `;
+}
+
+async function apiGetJson(path, messages = {}) {
+  let response;
+  try {
+    response = await fetch(path, { headers: { Accept: "application/json" } });
+  } catch {
+    throw new Error(messages.unavailable || tr("机构追踪接口不可用：请使用 npm run serve 本地运行。"));
+  }
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload?.ok) {
+    if (response.status === 404 && /13F information table/i.test(payload?.error?.message || "")) {
+      throw new Error(tr("未找到该季度的 13F 信息表。"));
+    }
+    throw new Error(messages.failed || tr("SEC EDGAR 请求失败，请稍后重试。"));
+  }
+  return payload;
+}
+
+async function searchInstitutions(query) {
+  const inst = state.institutions;
+  const cleaned = String(query || "").trim();
+  inst.query = cleaned;
+  inst.error = "";
+  if (!cleaned) {
+    inst.results = [];
+    inst.searched = false;
+    inst.searching = false;
+    render();
+    return;
+  }
+  inst.searching = true;
+  render();
+  try {
+    const payload = await apiGetJson(`/api/13f/search?q=${encodeURIComponent(resolveInstitutionQuery(cleaned))}`);
+    inst.results = payload.managers || [];
+    inst.searched = true;
+  } catch (error) {
+    inst.results = [];
+    inst.searched = false;
+    inst.error = error?.message || tr("搜索失败：");
+  }
+  inst.searching = false;
+  render();
+}
+
+async function loadInstitutionFiling(accession, options = {}) {
+  const inst = state.institutions;
+  const cik = inst.selectedCik;
+  const index = inst.filings.findIndex((item) => item.accessionNumber === accession);
+  const filing = inst.filings[index] || inst.filings[0];
+  if (!filing) return;
+  inst.error = "";
+  inst.loading = true;
+  inst.accession = filing.accessionNumber;
+  inst.holdings = [];
+  inst.exited = [];
+  inst.summary = null;
+  inst.priorReportDate = "";
+  inst.holdingsPage = 1;
+  inst.exitedPage = 1;
+  if (!options.silent) render();
+  try {
+    const current = await apiGetJson(`/api/13f/holdings?cik=${encodeURIComponent(cik)}&accession=${encodeURIComponent(filing.accessionNumber)}`);
+    const priorFiling = inst.filings[index + 1];
+    let prior = null;
+    if (priorFiling) {
+      try {
+        prior = await apiGetJson(`/api/13f/holdings?cik=${encodeURIComponent(cik)}&accession=${encodeURIComponent(priorFiling.accessionNumber)}`);
+      } catch {
+        prior = null;
+      }
+    }
+    const changes = computeHoldingsChanges(current.holdings || [], prior ? (prior.holdings || []) : null);
+    inst.holdings = changes.holdings;
+    inst.exited = changes.exited;
+    inst.summary = current.summary || null;
+    inst.priorReportDate = prior ? (prior.reportDate || priorFiling.reportDate || "") : "";
+  } catch (error) {
+    inst.error = error?.message || tr("加载失败：");
+  }
+  inst.loading = false;
+  if (!options.silent) render();
+}
+
+async function openInstitution(cik, name = "") {
+  const inst = state.institutions;
+  inst.selectedCik = normalizeCik(cik);
+  inst.selectedName = name;
+  inst.error = "";
+  inst.loading = true;
+  inst.filings = [];
+  inst.accession = "";
+  inst.holdings = [];
+  inst.exited = [];
+  inst.summary = null;
+  inst.priorReportDate = "";
+  inst.events = [];
+  inst.eventsLoading = true;
+  inst.holdingsPage = 1;
+  inst.exitedPage = 1;
+  inst.eventsPage = 1;
+  inst.eventFilter = "all";
+  inst.parsingAll = false;
+  render();
+  try {
+    const [payload, eventsPayload] = await Promise.all([
+      apiGetJson(`/api/13f/filings?cik=${encodeURIComponent(inst.selectedCik)}`),
+      apiGetJson(`/api/sec/events?cik=${encodeURIComponent(inst.selectedCik)}&limit=20`).catch(() => null)
+    ]);
+    inst.selectedName = payload.name || name || inst.selectedName;
+    inst.filings = payload.filings || [];
+    inst.events = (eventsPayload?.events || []).map((event) => ({
+      ...event,
+      detail: null,
+      detailLoading: false,
+      detailError: ""
+    }));
+    inst.eventsLoading = false;
+    if (inst.filings.length) {
+      await loadInstitutionFiling(inst.filings[0].accessionNumber, { silent: true });
+    }
+  } catch (error) {
+    inst.eventsLoading = false;
+    inst.error = error?.message || tr("加载失败：");
+  }
+  inst.loading = false;
+  render();
+  if (inst.events.length) {
+    void loadInstitutionEventDetails(inst.events.slice(0, 2).map((event) => event.accessionNumber));
+  }
+}
+
+async function loadEtfHoldings(fund) {
+  const etf = state.etf;
+  const nextFund = String(fund || etf.fund || "ARKK").toUpperCase();
+  etf.fund = nextFund;
+  etf.loading = true;
+  etf.error = "";
+  etf.page = 1;
+  render();
+  try {
+    etf.data = await apiGetJson(`/api/etf/holdings?fund=${encodeURIComponent(nextFund)}`, {
+      unavailable: tr("ETF 数据接口不可用：请使用 npm run serve 本地运行。"),
+      failed: tr("ETF 数据请求失败，请稍后重试。")
+    });
+  } catch (error) {
+    etf.data = null;
+    etf.error = error?.message || tr("加载失败：");
+  }
+  etf.loading = false;
+  render();
+}
+
+function addInstitutionToWatchlist(cik, name) {
+  const inst = state.institutions;
+  const normalized = normalizeCik(cik);
+  if (!name || inst.watchlist.some((item) => item.cik === normalized)) return;
+  inst.watchlist = [...inst.watchlist, { cik: normalized, name }];
+  saveInstitutionWatchlist();
+}
+
+function removeInstitutionFromWatchlist(cik) {
+  const inst = state.institutions;
+  inst.watchlist = inst.watchlist.filter((item) => item.cik !== cik);
+  saveInstitutionWatchlist();
+  if (inst.selectedCik === cik) {
+    inst.selectedCik = "";
+    inst.selectedName = "";
+    inst.filings = [];
+    inst.accession = "";
+    inst.holdings = [];
+    inst.exited = [];
+    inst.summary = null;
+    inst.priorReportDate = "";
+    inst.events = [];
+    inst.holdingsPage = 1;
+    inst.exitedPage = 1;
+    inst.eventsPage = 1;
+    inst.eventFilter = "all";
+    inst.parsingAll = false;
+  }
+}
+
+async function loadInstitutionEventDetail(accessionNumber) {
+  const inst = state.institutions;
+  const cik = inst.selectedCik;
+  const event = inst.events.find((item) => item.accessionNumber === accessionNumber);
+  if (!event || event.detail || event.detailLoading) return;
+  event.detailLoading = true;
+  event.detailError = "";
+  render();
+  try {
+    const payload = await apiGetJson(
+      `/api/sec/event-detail?cik=${encodeURIComponent(cik)}&accession=${encodeURIComponent(event.accessionNumber)}&form=${encodeURIComponent(event.form)}`,
+      { failed: tr("明细解析失败，请稍后重试。") }
+    );
+    if (inst.selectedCik !== cik) return;
+    if (payload.detail) event.detail = payload.detail;
+    else event.detailError = tr("未能解析该披露的明细。");
+  } catch (error) {
+    if (inst.selectedCik !== cik) return;
+    event.detailError = error?.message || tr("明细解析失败，请稍后重试。");
+  }
+  event.detailLoading = false;
+  render();
+}
+
+async function loadInstitutionEventDetails(accessionNumbers) {
+  const inst = state.institutions;
+  const queue = (accessionNumbers || []).filter((accession) => {
+    const event = inst.events.find((item) => item.accessionNumber === accession);
+    return event && !event.detail && !event.detailLoading;
+  });
+  if (!queue.length) return;
+  const cik = inst.selectedCik;
+  inst.parsingAll = true;
+  render();
+  const worker = async () => {
+    while (queue.length) {
+      const accession = queue.shift();
+      await loadInstitutionEventDetail(accession);
+    }
+  };
+  try {
+    await Promise.all([worker(), worker()]);
+  } finally {
+    if (inst.selectedCik === cik) {
+      inst.parsingAll = false;
+      render();
+    }
+  }
+}
+
+function switchInstitutionSubTab(tab) {
+  const next = tab === "etf" ? "etf" : "holdings";
+  if (state.institutions.subTab === next) return;
+  state.institutions.subTab = next;
+  render();
+  if (next === "etf" && !state.etf.data && !state.etf.loading && !state.etf.error) {
+    loadEtfHoldings(state.etf.fund);
+  }
+}
+
+function setInstitutionPage(kind, target) {
+  const page = Math.max(1, Number(target) || 1);
+  if (kind === "holdings") state.institutions.holdingsPage = page;
+  else if (kind === "exited") state.institutions.exitedPage = page;
+  else if (kind === "events") state.institutions.eventsPage = page;
+  else if (kind === "etf") state.etf.page = page;
+  render();
+}
+
+function bindInstitutionEvents() {
+  document.querySelectorAll("[data-institution-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      switchInstitutionSubTab(button.dataset.institutionTab);
+    });
+  });
+  document.querySelectorAll("[data-page-kind]").forEach((button) => {
+    button.addEventListener("click", () => {
+      setInstitutionPage(button.dataset.pageKind, button.dataset.pageTo);
+    });
+  });
+  document.querySelectorAll("[data-page-select]").forEach((select) => {
+    select.addEventListener("change", () => {
+      setInstitutionPage(select.dataset.pageSelect, select.value);
+    });
+  });
+  document.querySelectorAll("[data-event-detail]").forEach((button) => {
+    button.addEventListener("click", () => {
+      loadInstitutionEventDetail(button.dataset.eventDetail);
+    });
+  });
+  document.querySelectorAll("[data-event-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.institutions.eventFilter = button.dataset.eventFilter || "all";
+      state.institutions.eventsPage = 1;
+      render();
+    });
+  });
+  document.querySelector("[data-parse-all-events]")?.addEventListener("click", () => {
+    const inst = state.institutions;
+    void loadInstitutionEventDetails(getFilteredInstitutionEvents(inst).map((event) => event.accessionNumber));
+  });
+  document.querySelector("#institutionSearchForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    searchInstitutions(document.querySelector("#institutionSearchInput")?.value || "");
+  });
+  document.querySelectorAll("[data-add-cik]").forEach((button) => {
+    button.addEventListener("click", () => {
+      addInstitutionToWatchlist(button.dataset.addCik, button.dataset.addName || "");
+      render();
+    });
+  });
+  document.querySelectorAll("[data-view-cik]").forEach((button) => {
+    button.addEventListener("click", () => {
+      openInstitution(button.dataset.viewCik, button.dataset.viewName || "");
+    });
+  });
+  document.querySelectorAll("[data-remove-cik]").forEach((button) => {
+    button.addEventListener("click", () => {
+      removeInstitutionFromWatchlist(button.dataset.removeCik);
+      render();
+    });
+  });
+  document.querySelector("#institutionFilingSelect")?.addEventListener("change", (event) => {
+    loadInstitutionFiling(event.currentTarget.value);
+  });
+  document.querySelector("#etfLoadButton")?.addEventListener("click", () => {
+    loadEtfHoldings(document.querySelector("#etfFundSelect")?.value || state.etf.fund);
+  });
+  document.querySelector("#etfFundSelect")?.addEventListener("change", (event) => {
+    state.etf.fund = event.currentTarget.value || "ARKK";
+  });
 }
 
 function renderSettingsPage() {
@@ -2462,6 +3327,7 @@ function bindDashboardEvents() {
   bindLanguageSwitch();
   bindVaultEvents();
   bindAiEvents();
+  bindInstitutionEvents();
   const addInput = document.querySelector("#addStatementsInput");
   document.querySelector("#addStatementsButton")?.addEventListener("click", () => addInput?.click());
   addInput?.addEventListener("change", () => {
@@ -3505,6 +4371,21 @@ function formatMoney(value, currency = "USD") {
     }).format(amount);
   } catch (error) {
     return `${currency} ${formatNumber(amount, 2)}`;
+  }
+}
+
+function formatCompactMoney(value, currency = "USD") {
+  if (!Number.isFinite(value)) return "—";
+  if (Math.abs(value) < 1_000_000) return formatMoney(value, currency);
+  try {
+    return new Intl.NumberFormat(numberLocale(), {
+      style: "currency",
+      currency,
+      notation: "compact",
+      maximumFractionDigits: 2
+    }).format(value);
+  } catch (error) {
+    return formatMoney(value, currency);
   }
 }
 

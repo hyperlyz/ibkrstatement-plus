@@ -4,6 +4,22 @@ import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
 import { lookup as lookupDns } from "node:dns/promises";
+import {
+  EVENT_FORMS,
+  normalizeAccession,
+  normalizeCik,
+  parse13fInformationTable,
+  parseEtfHoldingsCsv,
+  parseEventFilings,
+  parseSpdrHoldingsXlsx,
+  parseForm4Xml,
+  parseManagerSearch,
+  parseSchedule13Document,
+  parseSubmissions,
+  selectEventDocument,
+  selectInformationTable,
+  summarizeHoldings
+} from "./src/institutions.js";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
@@ -30,6 +46,48 @@ const FEED_MAX_ITEMS = 100;
 // SEC EDGAR rejects requests whose User-Agent has no contact address.
 const FETCH_USER_AGENT = process.env.EXTERNAL_USER_AGENT
   || "IBKR-Analytics-Plus/1.0 (local analysis; contact: contact@example.com)";
+const SEC_TIMEOUT_MS = 30_000;
+const SEC_CACHE_MS = 10 * 60_000;
+const SEC_MAX_BYTES = 32 * 1024 * 1024;
+const ETF_TIMEOUT_MS = 15_000;
+const ETF_CACHE_MS = 10 * 60_000;
+const ETF_MAX_BYTES = 4 * 1024 * 1024;
+const ETF_FUNDS = {
+  SPY: {
+    name: "SPDR S&P 500 ETF Trust",
+    url: "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx",
+    format: "xlsx"
+  },
+  DIA: {
+    name: "SPDR Dow Jones Industrial Average ETF Trust",
+    url: "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-dia.xlsx",
+    format: "xlsx"
+  },
+  ARKK: {
+    name: "ARK Innovation ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_INNOVATION_ETF_ARKK_HOLDINGS.csv"
+  },
+  ARKQ: {
+    name: "ARK Autonomous Technology & Robotics ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_AUTONOMOUS_TECH._%26_ROBOTICS_ETF_ARKQ_HOLDINGS.csv"
+  },
+  ARKW: {
+    name: "ARK Next Generation Internet ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_NEXT_GENERATION_INTERNET_ETF_ARKW_HOLDINGS.csv"
+  },
+  ARKG: {
+    name: "ARK Genomic Revolution ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_GENOMIC_REVOLUTION_ETF_ARKG_HOLDINGS.csv"
+  },
+  ARKF: {
+    name: "ARK Fintech Innovation ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_FINTECH_INNOVATION_ETF_ARKF_HOLDINGS.csv"
+  },
+  ARKX: {
+    name: "ARK Space Exploration & Innovation ETF",
+    url: "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_SPACE_EXPLORATION_%26_INNOVATION_ETF_ARKX_HOLDINGS.csv"
+  }
+};
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -349,6 +407,173 @@ async function handleQuote(request, response, url, { quoteFetch, cache }) {
       return;
     }
     const message = error?.message ? `Quote request failed: ${error.message}` : "Quote request failed";
+    sendJson(response, 502, { error: { message } });
+  }
+}
+
+async function readSec(url, { fetchImpl, cache }) {
+  const cached = cache.get(url);
+  if (cached && cached.expires > Date.now()) return cached.text;
+  const upstream = await fetchImpl(url, {
+    headers: { "User-Agent": FETCH_USER_AGENT, Accept: "application/json,application/xml,text/xml,*/*" },
+    signal: AbortSignal.timeout(SEC_TIMEOUT_MS)
+  });
+  if (!upstream.ok) throw new HttpError(502, `SEC EDGAR returned HTTP ${upstream.status}`);
+  const contentType = String(upstream.headers.get("content-type") || "");
+  const text = decodeExternalText(await readLimitedBody(upstream, SEC_MAX_BYTES), contentType);
+  cache.set(url, { expires: Date.now() + SEC_CACHE_MS, text });
+  return text;
+}
+
+function parseCikParam(url) {
+  const raw = String(url.searchParams.get("cik") || "").trim();
+  if (!/^\d{1,10}$/.test(raw)) throw new HttpError(400, "cik must be 1-10 digits");
+  return normalizeCik(raw);
+}
+
+async function handleEtfHoldings(request, response, url, { fetchImpl, cache }) {
+  if (!isAllowedOrigin(request)) {
+    sendJson(response, 403, { error: { message: "Cross-origin requests are not allowed" } });
+    return;
+  }
+  const fund = String(url.searchParams.get("fund") || "").trim().toUpperCase();
+  const config = ETF_FUNDS[fund];
+  if (!config) {
+    sendJson(response, 400, { error: { message: `Unsupported ETF: ${fund || "(empty)"}` } });
+    return;
+  }
+
+  const cached = cache.get(config.url);
+  if (cached && cached.expires > Date.now()) {
+    sendJson(response, 200, cached.payload);
+    return;
+  }
+
+  try {
+    const upstream = await fetchImpl(config.url, {
+      headers: {
+        "User-Agent": FETCH_USER_AGENT,
+        Accept: config.format === "xlsx"
+          ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,*/*;q=0.1"
+          : "text/csv,*/*;q=0.1"
+      },
+      signal: AbortSignal.timeout(ETF_TIMEOUT_MS)
+    });
+    if (!upstream.ok) throw new HttpError(502, `ETF provider returned HTTP ${upstream.status}`);
+    const bytes = await readLimitedBody(upstream, ETF_MAX_BYTES);
+    const parsed = config.format === "xlsx"
+      ? await parseSpdrHoldingsXlsx(bytes)
+      : parseEtfHoldingsCsv(decodeExternalText(bytes, String(upstream.headers.get("content-type") || "")));
+    const payload = {
+      ok: true,
+      fund,
+      name: config.name,
+      asOf: parsed.asOf,
+      holdings: parsed.holdings,
+      summary: parsed.summary,
+      source: config.url
+    };
+    cache.set(config.url, { expires: Date.now() + ETF_CACHE_MS, payload });
+    sendJson(response, 200, payload);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(response, error.status, { error: { message: error.message } });
+      return;
+    }
+    const message = error?.message ? `ETF request failed: ${error.message}` : "ETF request failed";
+    sendJson(response, 502, { error: { message } });
+  }
+}
+
+async function handle13f(request, response, url, { fetchImpl, cache }) {
+  if (!isAllowedOrigin(request)) {
+    sendJson(response, 403, { error: { message: "Cross-origin requests are not allowed" } });
+    return;
+  }
+
+  try {
+    if (url.pathname === "/api/13f/search") {
+      const query = String(url.searchParams.get("q") || "").trim();
+      if (!query || query.length > 80) throw new HttpError(400, "q must be 1-80 characters");
+      const target = `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company=${encodeURIComponent(query)}&type=13F-HR&dateb=&owner=include&count=40&output=atom`;
+      const xml = await readSec(target, { fetchImpl, cache });
+      sendJson(response, 200, { ok: true, query, managers: parseManagerSearch(xml) });
+      return;
+    }
+
+    if (url.pathname === "/api/13f/filings") {
+      const cik = parseCikParam(url);
+      const text = await readSec(`https://data.sec.gov/submissions/CIK${cik}.json`, { fetchImpl, cache });
+      const parsed = parseSubmissions(JSON.parse(text));
+      sendJson(response, 200, { ok: true, cik, name: parsed.name, filings: parsed.filings });
+      return;
+    }
+
+    if (url.pathname === "/api/sec/events") {
+      const cik = parseCikParam(url);
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit")) || 20));
+      const text = await readSec(`https://data.sec.gov/submissions/CIK${cik}.json`, { fetchImpl, cache });
+      const json = JSON.parse(text);
+      sendJson(response, 200, {
+        ok: true,
+        cik,
+        name: String(json?.name || "").trim(),
+        events: parseEventFilings(json, limit)
+      });
+      return;
+    }
+
+    if (url.pathname === "/api/sec/event-detail") {
+      const cik = parseCikParam(url);
+      const accessionNumber = normalizeAccession(url.searchParams.get("accession"));
+      const form = String(url.searchParams.get("form") || "").trim().toUpperCase();
+      if (!accessionNumber) throw new HttpError(400, "accession must be a valid filing accession number");
+      if (!EVENT_FORMS.has(form)) throw new HttpError(400, "form must be a supported event form");
+      const folder = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accessionNumber.replace(/\D/g, "")}`;
+      const indexText = await readSec(`${folder}/index.json`, { fetchImpl, cache });
+      const documentName = selectEventDocument(JSON.parse(indexText), form);
+      if (!documentName) throw new HttpError(404, "No document found for this filing");
+      const content = await readSec(`${folder}/${encodeURIComponent(documentName)}`, { fetchImpl, cache });
+      const detail = form.startsWith("4") ? parseForm4Xml(content) : parseSchedule13Document(content);
+      if (!detail) throw new HttpError(422, "Unable to parse filing details");
+      sendJson(response, 200, { ok: true, cik, accessionNumber, form, document: documentName, detail });
+      return;
+    }
+
+    if (url.pathname === "/api/13f/holdings") {
+      const cik = parseCikParam(url);
+      const accessionNumber = normalizeAccession(url.searchParams.get("accession"));
+      if (!accessionNumber) throw new HttpError(400, "accession must be a valid 13F accession number");
+
+      const submissionsText = await readSec(`https://data.sec.gov/submissions/CIK${cik}.json`, { fetchImpl, cache });
+      const submissions = parseSubmissions(JSON.parse(submissionsText));
+      const filing = submissions.filings.find((item) => item.accessionNumber === accessionNumber) || {};
+      const folder = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accessionNumber.replace(/\D/g, "")}`;
+      const indexText = await readSec(`${folder}/index.json`, { fetchImpl, cache });
+      const tableFile = selectInformationTable(JSON.parse(indexText));
+      if (!tableFile) throw new HttpError(404, "No 13F information table found for this filing");
+      const tableXml = await readSec(`${folder}/${encodeURIComponent(tableFile)}`, { fetchImpl, cache });
+      const { holdings, summary } = summarizeHoldings(parse13fInformationTable(tableXml));
+      sendJson(response, 200, {
+        ok: true,
+        cik,
+        name: submissions.name,
+        accessionNumber,
+        filingDate: filing.filingDate || "",
+        reportDate: filing.reportDate || "",
+        holdings,
+        summary
+      });
+      return;
+    }
+
+    throw new HttpError(404, "Unknown 13F endpoint");
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(response, error.status, { error: { message: error.message } });
+      return;
+    }
+    const message = error?.message ? `SEC request failed: ${error.message}` : "SEC request failed";
     sendJson(response, 502, { error: { message } });
   }
 }
@@ -698,10 +923,40 @@ export function createAppServer(options = {}) {
   const quoteFetch = options.quoteFetch || globalThis.fetch;
   const quoteCache = new Map();
   const externalFetch = options.externalFetch || globalThis.fetch;
+  const secFetch = options.secFetch || globalThis.fetch;
+  const secCache = new Map();
+  const etfFetch = options.etfFetch || globalThis.fetch;
+  const etfCache = new Map();
   const lookupImpl = options.lookupImpl || lookupDns;
   const feedCache = new Map();
   return createServer((request, response) => {
     const url = new URL(request.url || "/", `http://${host}:${port}`);
+
+    if (url.pathname === "/api/etf/holdings") {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      handleEtfHoldings(request, response, url, { fetchImpl: etfFetch, cache: etfCache }).catch(() => {
+        if (response.headersSent) response.destroy();
+        else sendJson(response, 500, { error: { message: "Internal ETF proxy error" } });
+      });
+      return;
+    }
+
+    if (url.pathname === "/api/13f/search" || url.pathname === "/api/13f/filings" || url.pathname === "/api/13f/holdings" || url.pathname === "/api/sec/events" || url.pathname === "/api/sec/event-detail") {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      handle13f(request, response, url, { fetchImpl: secFetch, cache: secCache }).catch(() => {
+        if (response.headersSent) response.destroy();
+        else sendJson(response, 500, { error: { message: "Internal 13F proxy error" } });
+      });
+      return;
+    }
 
     if (url.pathname === "/api/fetch" || url.pathname === "/api/feed") {
       if (request.method !== "POST") {
