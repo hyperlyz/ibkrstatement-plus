@@ -1,4 +1,4 @@
-import { readZip, readZipText } from "./vaultZip.js";
+import { readZip, readZipText } from "./vaultZip.js?v=1.0.3";
 
 const XML_ENTITIES = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " "

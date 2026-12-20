@@ -1,12 +1,12 @@
-import { translate } from "./i18n.js?v=1.0.2";
-import { decodeReportFile } from "./encoding.js?v=1.0.2";
-import { parseIbkrReports } from "./parser.js?v=1.0.2";
-import { createIdleTimer } from "./autoLock.js?v=1.0.2";
-import { createVaultService } from "./vault.js?v=1.0.2";
-import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, stripToolCallMarkup, testChatConnection } from "./ai.js?v=1.0.2";
-import { createIndexedDbStore } from "./vaultStore.js?v=1.0.2";
-import { computeHoldingsChanges, normalizeCik } from "./institutions.js?v=1.0.2";
-import { etfAliasZh, institutionAliasZh, resolveInstitutionQuery, securityAliasZh } from "./aliases.js?v=1.0.2";
+import { translate } from "./i18n.js?v=1.0.3";
+import { decodeReportFile } from "./encoding.js?v=1.0.3";
+import { parseIbkrReports } from "./parser.js?v=1.0.3";
+import { createIdleTimer } from "./autoLock.js?v=1.0.3";
+import { createVaultService } from "./vault.js?v=1.0.3";
+import { buildAnalysisSummary, buildChatMessages, estimateTokens, renderAssistantMarkdown, resetAiToolsCapability, runAnalysisTurn, stripToolCallMarkup, testChatConnection } from "./ai.js?v=1.0.3";
+import { createIndexedDbStore } from "./vaultStore.js?v=1.0.3";
+import { computeHoldingsChanges, normalizeCik } from "./institutions.js?v=1.0.3";
+import { etfAliasZh, institutionAliasZh, resolveInstitutionQuery, securityAliasZh } from "./aliases.js?v=1.0.3";
 
 const app = document.querySelector("#app");
 
@@ -3573,7 +3573,7 @@ async function loadSample() {
   state.importing = true;
   render();
   try {
-    const response = await fetch("./samples/ibkr-sample-demo.csv?v=1.0.2");
+    const response = await fetch("./samples/ibkr-sample-demo.csv?v=1.0.3");
     if (!response.ok) throw new Error("sample unavailable");
     const text = await response.text();
     if (revision !== state.importRevision) return;

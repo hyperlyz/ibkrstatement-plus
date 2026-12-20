@@ -9,7 +9,7 @@
 Local-first analytics for Interactive Brokers Activity Statements.
 
 <p>
-  <a href="package.json"><img src="https://img.shields.io/badge/version-1.0.2-e31937?style=flat-square" alt="Version 1.0.2" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-1.0.3-e31937?style=flat-square" alt="Version 1.0.3" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT License" /></a>
   <a href="#隐私与数据"><img src="https://img.shields.io/badge/processing-local-057a55?style=flat-square" alt="报表在本地处理" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/runtime_dependencies-0-475569?style=flat-square" alt="零运行时依赖" /></a>

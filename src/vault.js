@@ -1,5 +1,5 @@
-import { parseIbkrReports } from "./parser.js?v=1.0.2";
-import { createZip, readZip, readZipText } from "./vaultZip.js?v=1.0.2";
+import { parseIbkrReports } from "./parser.js?v=1.0.3";
+import { createZip, readZip, readZipText } from "./vaultZip.js?v=1.0.3";
 import {
   aadFor,
   createVault as createCryptoVault,
@@ -14,10 +14,10 @@ import {
   unlockVault,
   VAULT_CRYPTO,
   verifyHmacBase64
-} from "./vaultCrypto.js?v=1.0.2";
+} from "./vaultCrypto.js?v=1.0.3";
 
 export const SCHEMA_VERSION = 1;
-export const PARSER_VERSION = "1.0.2";
+export const PARSER_VERSION = "1.0.3";
 export const ZIP_FORMAT = "ibkr-vault-zip";
 export const ZIP_FORMAT_VERSION = 1;
 
